@@ -3,7 +3,6 @@
 from .bucket import BucketIndex, build_buckets
 from .external_sort import external_sort
 from .parallel import (
-    bisect_find_in_chunk,
     chunk_is_sorted,
     linear_find_in_chunk,
     sort_chunk,
@@ -12,7 +11,6 @@ from .sample import reservoir_sample
 
 __all__ = [
     "BucketIndex",
-    "bisect_find_in_chunk",
     "build_buckets",
     "chunk_is_sorted",
     "external_sort",

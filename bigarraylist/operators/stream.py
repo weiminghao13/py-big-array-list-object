@@ -358,13 +358,6 @@ class StreamMixin(Generic[T]):
             total += item
         return total  # type: ignore[no-any-return]
 
-    def _avg(self) -> float:
-        """求平均值。空数据抛 ValueError。"""
-        n = len(self)
-        if n == 0:
-            raise ValueError("avg() of empty iterable")
-        return self._sum() / n  # type: ignore[operator]
-
     # ==================== 链式 API 入口 ====================
     def lazy(self) -> LazyChain[T]:
         """切换到链式 API：返回包装 self._fresh_iter() 的 LazyChain。

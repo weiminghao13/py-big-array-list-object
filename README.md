@@ -7,7 +7,8 @@
 算子组合、按需产出，从而在内存可控的前提下处理远超内存的数据量。
 
 > 版本：0.3.0（构造函数惰性化 + from_stream 磁盘落盘 + find 真正惰性早停 +
-> sort reverse + min/max/sum/avg 聚合 + __repr__；旧 API 100% 向后兼容）
+> sort reverse + min/max/sum/avg 聚合 + 数值源 Cython C 快路径 + __repr__；
+> 旧 API 100% 向后兼容）
 
 ## 安装
 
@@ -39,7 +40,7 @@ result = (arr.lazy()
              .map(lambda x: x * 10)
              .distinct()
              .slice(0, 5)
-             .collect())           # [30, 40, 90, 60, 50]
+             .collect())           # [30, 40, 50, 90, 60]
 
 # 4) 持久化分桶（新）：建桶一次，多次 find 复用，O(n/N) 每次查询
 with arr.build_buckets() as idx:
@@ -64,7 +65,7 @@ with arr.build_buckets() as idx:
 | 排序 | `sort` | 数值内存源 C 排序；其他源按阈值内存/外部排序；数值磁盘帧 C 多路归并 |
 | **流式构造（新）** | `from_stream` / `length=` | generator 不再强制物化；`from_stream()` 磁盘落盘内存 O(1)；`length=` 跳过 list() |
 | **聚合（新）** | `min`/`max`/`sum`/`avg`/`count` | 数值源 C 快路；`avg()` 复用 `sum()/len()` |
-| 流式算子（裸生成器） | `map`/`filter`/`reduce`/`slice`/`distinct`/`concat`/`chain`/`group_by`/`count_if` | 数值去重使用 C 哈希并保留首次出现顺序 |
+| 流式算子（裸生成器） | `map`/`filter`/`reduce`/`slice`/`distinct`/`concat`/`chain`/`group_by`/`count_if` | 数值源 map/filter 走 C 快路返回可链式 `FastListResult`；数值去重使用 C 哈希并保留首次出现顺序 |
 | **链式算子（新）** | `.lazy()` → `LazyChain` | `.filter().map().distinct().collect()` 链式组合 |
 | **配置对象（新）** | `BigArrayConfig` | 阈值、外部排序、桶数与桶文件缓冲均可调 |
 | **自定义异常（新）** | `exceptions` | 继承标准异常，向后兼容；`raise_custom=True` 启用 |
@@ -90,11 +91,15 @@ PyBigArrayListObject/
 │   │   ├── parallel.py          #   模块级可 pickle 函数（子进程安全）
 │   │   ├── external_sort.py     #   低内存外部排序（streaming/block 两种）
 │   │   ├── bucket.py            #   BucketIndex + build_buckets 持久化分桶
+│   │   ├── fileio.py            #   批量 pickle 帧 + 自描述数值二进制帧
+│   │   ├── _pool.py             #   进程级共享懒加载进程池
 │   │   └── sample.py            #   蓄水池抽样
+│   ├── _fast/                   # Cython 数值快路径（.pyx 源码；.pyd 未编译时静默回退）
 │   └── utils/
 │       ├── scale.py             # ScaleHelper/choose_chunk_size/...
 │       └── validation.py        # 参数校验（标准异常 or 自定义异常切换）
-├── tests/                       # pytest 套件（test_core/test_api/test_scale + conftest）
+├── benchmarks/                  # 性能基准（含 --hotspots 快路专项）
+├── tests/                       # pytest 套件（test_core/test_api/test_scale/test_fast_parallel + conftest）
 ├── docs/                        # 架构说明 / API 参考
 ├── examples/                    # 使用示例
 ├── pyproject.toml               # 项目配置 + ruff/mypy/pytest/coverage
@@ -105,10 +110,10 @@ PyBigArrayListObject/
 ## 质量工具
 
 ```bash
-pytest                          # 跑测试（46 个）
-ruff check bigarraylist tests   # Lint
-ruff format bigarraylist tests  # 格式化
-mypy bigarraylist               # 静态类型检查（moderate，见 pyproject 注释）
+pytest                          # 跑测试（133 个）
+ruff check bigarraylist tests examples   # Lint
+ruff format bigarraylist tests examples  # 格式化
+mypy bigarraylist               # 静态类型检查（严格模式：disallow_untyped_defs 等）
 pytest --cov=bigarraylist       # 覆盖率
 pre-commit run --all-files      # 提交前检查
 ```
@@ -117,10 +122,11 @@ pre-commit run --all-files      # 提交前检查
 
 - **`_fresh_iter()`**：所有算子统一通过它拿一份**独立**的局部迭代器，全程操作局部变量，
   绝不碰 `self.__data`——算子调用零副作用、可重复调用。
-- **三级排序分流**：按数据量选 `sorted()` / 内存多进程分块 / 外部排序，兼顾速度与内存。
-- **低内存外部排序（新）**：默认 streaming 模式——阶段 1 逐条 `pickle.dump` 落盘，
-  阶段 2 每个文件用 lazy 迭代器逐条 `pickle.load`，`heapq.merge` 同时驱动。
-  内存峰值 = O(块数) 文件句柄 + O(块数) 临时元素（≈ 32），**真正符合"外部排序"语义**，
+- **三级排序分流**：默认全部走 `sorted()`（纯 C Timsort）；`memory_parallel_sort_enabled=True`
+  时中数据走内存多进程分块；≥ 1M 走外部排序。list/tuple 纯数值源优先走 `_fast` C 快路径。
+- **低内存外部排序**：默认 streaming 模式——阶段 1 批量帧落盘（纯数值批走 int64/float64
+  二进制帧零 pickle），阶段 2 每个文件流式读帧逐条产出；同类型纯数值帧在 C 层多路归并。
+  内存峰值 = O(块数) 句柄 + O(块数 × 批大小)，**真正符合"外部排序"语义**，
   能处理远超内存的数据。需要快 3~5 倍但内存放得下时，设
   `BigArrayConfig(external_sort_streaming_merge=False)` 走整块模式。
 - **cooperative multiple inheritance**：`BaseBigArrayList` 多继承 `_CoreBase + CRUDMixin +

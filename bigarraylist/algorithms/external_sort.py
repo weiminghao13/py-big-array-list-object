@@ -3,9 +3,9 @@
 核心改进（对比重构前的整块版本）：
     - 重构前：阶段 2 整块 pickle.load，所有 chunk_list 同时在内存，
       内存峰值 ≈ 数据总量，违背"外部排序"的初衷。
-    - 重构后：阶段 1 逐条 pickle.dump 到文件（每条独立可 load），
-      阶段 2 每个文件用一个 lazy 文件迭代器，每次只 load 一条。
-      内存峰值 = O(块数) 文件句柄 + O(块数) 单条元素。
+    - 重构后：阶段 1 按批量帧落盘（每批 pickle_batch_size 条；纯数值批走
+      int64/float64 二进制帧，零 pickle），阶段 2 每个文件用流式帧迭代器
+      逐批读回、逐条产出。内存峰值 = O(块数) 句柄 + O(块数 × batch_size)。
 
 阶段 1 的块落盘分两条路（方案③）：
     - 纯数值块（int64/float64）：主进程内 C introsort 后直接写二进制帧，
@@ -100,7 +100,7 @@ def _resolve_pipeline_depth(max_workers: int | None, config: BigArrayConfig) -> 
 def _streaming_file_iter(f: IO[bytes]) -> Generator[T, None, None]:
     """streaming 归并模式的文件迭代器（自描述帧格式，方案③）。
 
-    文件用 dump_frames / dump_sorted_frames 写入。每帧读回一批再逐条 yield：
+    文件用 dump_frames / dump_sorted_frames_kind 写入。每帧读回一批再逐条 yield：
     - 数值帧零 pickle（int64/float64 原生字节），非数值帧回退 pickle
     - 对外仍是逐条产出，heapq.merge 零改动
     内存：O(batch_size) per file（32 块 × 4096 × 100B ≈ 13MB，
@@ -167,11 +167,13 @@ def external_sort(
     返回：生成器，按 key 的非降序（或非升序 if reverse）逐条产出已排序元素。
 
     内存模型（streaming 模式，默认）：
-        - 阶段 1：双缓冲流水线排序 + 逐条落盘。submit 一块后立即继续读下一块，
-          飞行队列满（_BUFFER_DEPTH=2 块）时才 .result() 落盘最老的一块；
-          排序 N 与 "读 N+1 + 落 N-1" 并行。内存峰值 ≈ 2*chunk_size。
-        - 阶段 2：所有块各持一个文件句柄 + lazy 迭代器，每次 yield 一条。
-          内存峰值 = O(块数)（≈ 32）文件句柄 + O(块数) 临时元素。
+        - 阶段 1：流水线排序 + 批量帧落盘。submit 一块后立即继续读下一块，
+          飞行队列满（深度 = config.external_sort_pipeline_depth，默认
+          2×workers）时才 .result() 落盘最老的一块；排序 N 与
+          "读 N+1 + 落 N-1" 并行。内存峰值 ≈ 深度 × chunk_size。
+        - 阶段 2：所有块各持一个文件句柄 + 流式帧迭代器，逐批读回、逐条 yield。
+          纯数值块已在主进程 C 排序落盘，同类型数值帧进一步走 C 多路归并。
+          内存峰值 = O(块数)（≈ 32）文件句柄 + O(块数 × batch_size) 临时批。
         适合"数据量远超内存"的场景。
 
     内存模型（block 模式，external_sort_streaming_merge=False）：

@@ -1,6 +1,7 @@
 # 架构说明
 
-> 版本 0.2.0：从单文件 908 行 `baseBigArrayList.py` 重构为四层包结构。
+> 版本 0.3.0：四层包结构 + `_fast` Cython 数值快路径层。
+> （0.2.0 从单文件 908 行 `baseBigArrayList.py` 重构为包结构。）
 
 ## 四层架构
 
@@ -13,7 +14,8 @@
 │  core/base.py · _CoreBase(__slots__+迭代协议+_fresh_iter)        │  ← 核心机制
 │                BaseBigArrayList(_CoreBase, *所有mixin) 组合        │
 ├──────────────────────────────────────────────────────────────┤
-│  algorithms/  · parallel / external_sort / bucket / sample      │  ← 算法实现层
+│  algorithms/  · parallel / external_sort / bucket / fileio      │  ← 算法实现层
+│  _fast/       · int64_ops / float64_ops / merge_ops (Cython)    │  ← C 数值快路径层
 │  utils/       · scale / validation                              │  ← 工具层
 │  config.py    · BigArrayConfig                                  │
 │  exceptions.py · BigArrayListError + 子类                        │
@@ -22,10 +24,11 @@
 
 | 层 | 职责 | 不做什么 |
 | --- | --- | --- |
-| `_api.py` | 公共方法签名 + 入口参数校验 + 用户级语义 | 不实现算法细节，转调 mixin |
+| `_api.py` | 公共方法签名 + 入口参数校验 + 用户级语义 + 数值快路拦截 | 不实现算法细节，转调 mixin |
 | `operators/` | 用 `_fresh_iter()` 实现各类算子（CRUD / 查找 / 排序 / 流式） | 不校验参数、不声明字段 |
-| `core/base.py` | `__slots__` + 迭代协议 + `_fresh_iter` + 蓄水池抽样 | 不实现算子（除 `_sample` 直接依赖算法函数） |
-| `algorithms/` | 可独立调用的算法实现（external_sort / build_buckets / sort_chunk / reservoir_sample） | 不持有状态、不访问实例字段 |
+| `core/base.py` | `__slots__` + 迭代协议 + `_fresh_iter` + `_DiskSpillIterable`（from_stream 落盘）+ 蓄水池抽样 | 不实现算子（除 `_sample` 直接依赖算法函数） |
+| `algorithms/` | 可独立调用的算法实现（external_sort / build_buckets / sort_chunk / 帧IO / reservoir_sample） | 不持有状态、不访问实例字段 |
+| `_fast/` | Cython 紧凑数值数组（int64/float64）+ 帧编解码 + C 多路归并；`.pyd` 未编译时静默回退 | 不触碰实例状态，只收 list / 迭代器 |
 | `utils/` + `config` + `exceptions` | 量级判定 / 参数校验 / 阈值配置 / 异常层次 | 无业务逻辑 |
 
 ## cooperative multiple inheritance（mixin 组合）
@@ -65,6 +68,9 @@ class BaseBigArrayList(_CoreBase, CRUDMixin, StreamMixin, SortMixin, SearchMixin
 - `list` / `tuple` / `str` 等：`iter(source)`（容器可重复迭代，零物化）
 - generator source：构造时已被 `list(...)` 物化并写回 `self.__source`，
   因此 `_fresh_iter()` 拿的是物化后的 list（不再耗尽）。
+- `from_stream()` 落盘源：`_DiskSpillIterable`，`_fresh_iter()` 从磁盘流式读帧
+  （内存 O(batch_size)），可无限次重复迭代；纯数值批走 int64/float64
+  二进制帧零 pickle，混合/非数值批回退 pickle 帧。
 
 ## 迭代协议
 
@@ -75,7 +81,7 @@ class BaseBigArrayList(_CoreBase, CRUDMixin, StreamMixin, SortMixin, SearchMixin
 
 | 方法 | 是否排序 | 返回下标 | 建桶 | 适合场景 |
 | --- | --- | --- | --- | --- |
-| `find` | 否 | 原始下标 | 否 | 单次 / 少量查找，惰性、可早停 |
+| `find` | 否 | 原始下标 | 否 | 单次 / 少量查找，惰性、可早停；数值内存源 C 扫描 |
 | `binary_search` | 是（每次调用先排序） | 排序后下标 | 否 | 数值源复用 C 排序快路；反复 bisect 可自行复用有序 list |
 | `bucket_find` | 否 | 原始下标 | **每次重建** | 单次分桶查找（语义同 find，哈希分桶加速） |
 | `build_buckets` → `BucketIndex.find` | 否 | 原始下标 | **建一次复用** | 同批数据多次查找，建桶一次 O(n) 后每次 O(n/N) |
@@ -93,13 +99,16 @@ with arr.build_buckets(key_func=lambda u: u.id) as idx:
         hits = list(idx.find(tgt))   # 每次只扫目标桶
 ```
 
-## 排序三级分流
+## 排序分流
+
+数值内存源（list/tuple 且全为 int64/float64、无 key 函数）直接走 `_fast` C introsort，
+任何量级都不落盘，不进下面的通用分流（见"数值快路径"）。
 
 | 数据量 | 策略 | 内存 |
 | --- | --- | --- |
-| < 十万 | `sorted()` 直排 | O(n) |
-| 十万 ~ 百万 | 多进程分块排序 + 归并 | O(块大小 × 进程数) |
-| ≥ 百万 | 外部排序（分块排序 + 落盘 + `heapq.merge`） | 见下 |
+| < external_sort_threshold（默认 1M） | `sorted()` 直排（纯 C Timsort） | O(n) |
+| 同上且 `memory_parallel_sort_enabled=True` | 多进程分块排序 + 内存归并（默认关——IPC 开销通常负优化，仅"核多 + 比较贵"时 opt-in） | O(块大小 × 进程数) |
+| ≥ external_sort_threshold | 外部排序（分块排序 + 落盘 + 多路归并） | 见下 |
 
 ### 外部排序两种归并模式
 
@@ -107,7 +116,7 @@ with arr.build_buckets(key_func=lambda u: u.id) as idx:
 
 | 模式 | 阶段 1 落盘 | 阶段 2 归并 | 内存峰值 | 速度 | 适合 |
 | --- | --- | --- | --- | --- | --- |
-| **streaming（默认）** | 逐条 `pickle.dump` | 每文件 lazy 迭代器逐条 `pickle.load` | O(块数) 句柄 + O(块数) 元素（≈32） | 较慢 | 数据量远超内存 |
+| **streaming（默认）** | 批量帧：每批 `pickle_batch_size` 条一次 dump；纯数值批走 int64/float64 二进制帧（零 pickle），纯数值块进一步在主进程 C 排序（不经进程池） | 每文件流式读帧、逐条产出；同类型纯数值帧走 C 层多路归并，混合/非数值回退 `heapq.merge` | O(块数) 句柄 + O(块数 × batch_size) | 较慢 | 数据量远超内存 |
 | block | 整块 `pickle.dump(list)` | 每文件一次 `pickle.load` 读整 list | ≈ 数据总量 | 快 3~5 倍 | 数据放得下内存 |
 
 > 0.1.0 默认走 block 模式（归并峰值 ≈ 数据总量，违背"外部排序"初衷）。
@@ -116,6 +125,27 @@ with arr.build_buckets(key_func=lambda u: u.id) as idx:
 
 外部排序分块由 `choose_external_sort_chunk_size` 决定：目标 32 块、单块 100k~5M，
 块数少 → 阶段 1 调度少、阶段 2 归并堆小 → 更快。
+
+## 数值快路径（_fast，Cython）
+
+源为 list/tuple 且元素全为 int64 范围 int 或 int/float（bool 被拒）时，
+`fast_numeric()` 构建紧凑 C 数组（`Int64Array` / `Float64Array`），并按
+(源id, 源长度) 缓存在实例上——连续调用多个数值算子只付一次 O(n) 转换成本。
+命中快路的算子跳过通用阈值分流：
+
+| 算子 | C 实现 |
+| --- | --- |
+| `sort` / `binary_search` | introsort 到新数组再物化 |
+| `find` / `in` | C 线性扫描直接给出全部命中下标 |
+| `sum` / `avg` / `min` / `max` | C 循环；int 源且 ≥ `fast_parallel_threshold` 切 prange 多线程 |
+| `distinct` | C 哈希表返回首次出现下标（NaN 回退 Python，保留对象身份语义） |
+| `map` / `filter` / `reduce` / `count_if` | C 循环 + Python 回调（仅 int 源；float 源回退通用路径） |
+| `is_sorted` / `view` | C 单遍检查 / 步长 1 零拷贝指针偏移 |
+
+外部排序链路同样受益：纯数值块在主进程 C 排序 + 二进制帧落盘（不经进程池、不 pickle），
+归并阶段同类型数值帧走 `merge_ops` 的 C 层多路归并（`heapq.merge` 的数值替身）。
+
+`.pyd` 未编译（纯源码分发）时所有快路静默回退，行为与纯 Python 版一致。
 
 ## 配置对象
 
@@ -152,8 +182,10 @@ BigArrayListError                       ← 所有自定义异常的根（继承
 ## 临时文件
 
 - 外部排序写 `big_sort_*.tmp`
-- 分桶查找写 `big_bucket_{idx}_*.tmp`（文件名含桶下标，`BucketIndex` 据此定位目标桶）
+- 分桶查找 / 分桶去重写 `big_bucket_{idx}_*.tmp`（文件名含桶下标，`BucketIndex` 据此定位目标桶）
+- `from_stream` 落盘写 `big_stream_*.tmp`
+- 哈希分桶去重写 `big_distinct_{idx}_*.tmp`
 
-均在 `finally` 中清理；`BucketIndex.close()` 幂等。测试用 `glob` 扫描临时目录，
-确保无泄漏（`test_external_sort_correctness_and_cleanup`、
+均在 `finally` 中清理；`BucketIndex.close()` 与 `_DiskSpillIterable.close()` 幂等。
+测试用 `glob` 扫描临时目录，确保无泄漏（`test_external_sort_correctness_and_cleanup`、
 `test_bucket_find_temp_file_cleanup`）。

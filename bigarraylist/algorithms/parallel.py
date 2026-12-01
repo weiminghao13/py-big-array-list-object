@@ -8,7 +8,6 @@ pickle 时找不到定义。本文件按职责拆分原 core.py 顶部的四个�
 
 from __future__ import annotations
 
-import bisect as _bisect_mod
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -49,27 +48,14 @@ def chunk_is_sorted(args: tuple[list[T]]) -> bool:
     return chunk == sorted(chunk)  # type: ignore[type-var]
 
 
-def bisect_find_in_chunk(args: tuple[list[T], T, int]) -> list[tuple[int, T]]:
-    """在**已排序**的单个 chunk 内用 bisect 找所有等于 target 的元素。
-
-    返回 (全局下标, 元素) 列表。
-    """
-    chunk, target, start_index = args
-    left = _bisect_mod.bisect_left(chunk, target)  # type: ignore[call-overload]
-    right = _bisect_mod.bisect_right(chunk, target)  # type: ignore[call-overload]
-    return [(start_index + i, chunk[i]) for i in range(left, right)]
-
-
 # ==================== 向后兼容别名 ====================
 # 重构前这些函数在 bigarraylist.core 模块下，名字带下划线前缀。
 # 现有测试 / 外部代码若直接 import，保留别名避免破坏。
 _linear_find_in_chunk: Any = linear_find_in_chunk
 _sort_chunk: Any = sort_chunk
 _chunk_is_sorted: Any = chunk_is_sorted
-_bisect_find_in_chunk: Any = bisect_find_in_chunk
 
 __all__ = [
-    "bisect_find_in_chunk",
     "chunk_is_sorted",
     "linear_find_in_chunk",
     "sort_chunk",

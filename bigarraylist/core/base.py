@@ -309,13 +309,6 @@ class _CoreBase(Generic[T]):
                 "range 等实现了 __reversed__ 或 __getitem__ 的类型）；请用 list/tuple 构造"
             ) from e
 
-    def _copy_iter(self) -> Generator[T, None, None]:
-        """复制迭代器：从头到尾逐个产出元素。
-
-        全程操作 _fresh_iter()，不碰 self.__data。
-        """
-        yield from self._fresh_iter()
-
     # ===== 供子类（_api.BigArrayList）访问原始 source（copy/构造新实例） =====
     def _get_source(self) -> int | Iterable[Any]:
         """返回原始 source（int / list / tuple / ...）。

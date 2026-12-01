@@ -24,7 +24,7 @@ def main() -> None:
         arr.lazy().filter(lambda x: x > 2).map(lambda x: x * 10).distinct().slice(0, 5).collect()
     )  # 终结：物化为 list
     print("chain .filter.map.distinct.slice.collect:", result)
-    # [30, 40, 90, 60, 50]
+    # [30, 40, 50, 90, 60]
 
     # 4) 蓄水池抽样：从 10 万条流里随机抽 5 个
     sample = list(BigArrayList(range(100_000)).sample(5, seed=42))
@@ -55,7 +55,7 @@ def main() -> None:
     cfg = BigArrayConfig(external_sort_streaming_merge=False)
     big = BigArrayList(range(1_500_000), config=cfg)
     top3 = list(itertools.islice(big.sort(), 3))
-    print("block-mode external sort 前3:", top3)  # [0, 0, 0]
+    print("block-mode external sort 前3:", top3)  # [0, 1, 2]
 
 
 if __name__ == "__main__":

@@ -284,18 +284,6 @@ cdef class Int64Array:
                 count += 1
         return count
 
-    def py_map_filter_sum(self, object map_fn, object pred):
-        """融合 map+filter+sum：单遍扫描（对齐方案第④招）。"""
-        cdef:
-            int64_t total = 0
-            Py_ssize_t i
-            object x
-        for i in range(self.n):
-            x = self.data[i]
-            if pred(x):
-                total += map_fn(x)
-        return total
-
     # ==================== 多线程（prange + 释放 GIL，第三步） ====================
 
     def py_sum_parallel(self, Py_ssize_t num_threads=0):

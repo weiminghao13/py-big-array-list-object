@@ -12,15 +12,23 @@
 ## 构造
 
 ```python
-BigArrayList(source, *, config=None, raise_custom=False)
+BigArrayList(source, *, config=None, raise_custom=False, length=None)
 ```
 
 - `source` 为 `int`：生成 N 个 0（大数据惰性测试用）。
 - `source` 为 `list` / `tuple`（有 `__len__`）：直接用其长度，惰性产出。
-- `source` 为 generator / 无 `__len__` 的迭代器：构造时**物化**拿长度（大数据不推荐）。
+- `source` 为 generator / 无 `__len__` 的迭代器：构造时**物化**拿长度（大数据不推荐，改用 `from_stream`）。
+- `length: int | None`：source 无 `__len__` 但**可重复迭代**时（如文件对象、自定义可迭代类），
+  手动指定长度可跳过 `list()` 物化；一次性流请改用 `from_stream()`。
 - `config: BigArrayConfig | None`：阈值配置；`None` 用 `BigArrayConfig.default()`。
 - `raise_custom: bool`：`True` 时校验失败抛自定义异常子类（仍继承标准异常）；
   默认 `False` 抛标准异常（向后兼容）。
+
+### `BigArrayList.from_stream(source, *, config=None, raise_custom=False, length=None)`
+
+从一次性流（generator/iterator）构造的替代构造器：边读边写临时文件，内存 O(1)，
+可处理远超内存的数据量。落盘后数据可重复迭代，所有算子正常工作。
+纯数值批走二进制帧零 pickle；混合/非数值批回退 pickle 帧（元素须可 pickle）。
 
 ## 迭代
 
@@ -61,16 +69,27 @@ BigArrayList(source, *, config=None, raise_custom=False)
 
 | 方法 | 说明 |
 | --- | --- |
-| `sort(max_workers=None)` | 惰性升序生成器，三级分流；默认 streaming 外部排序（低内存） |
-| `reverse()` | 反转生成器（list/tuple 源走 `reversed()` 视图，generator 源抛 `TypeError`） |
-| `copy() -> BigArrayList` | 独立实例（generator 源抛 `TypeError`） |
+| `sort(max_workers=None, key=None, reverse=False)` | 惰性排序生成器；默认 streaming 外部排序（低内存）。数值内存源且无 key 走 C 排序快路 |
+| `sort_numeric(reverse=False) -> FastListResult` | 仅 int/float list 源 + 已编译后端；否则抛 `RuntimeError`（应回退 `sort()`） |
+| `view(start=None, stop=None, step=1)` | 惰性切片；数值源步长 1 为零拷贝视图。负数不允许 |
+| `reverse()` | 反转生成器（list/tuple/str/range 源走 `reversed()` 视图；set、from_stream 落盘流抛 `TypeError`） |
+| `copy() -> BigArrayList` | 独立实例（所有可重复迭代源均支持，含 from_stream 落盘流） |
+
+## 聚合（单遍 O(n)，O(1) 内存）
+
+| 方法 | 说明 |
+| --- | --- |
+| `min(key=None, default=None)` / `max(key=None, default=None)` | 返回最小/最大元素；空数据返回 `default`；数值源 C 快路（并行版仅 int 源） |
+| `sum()` | 求和；空数据返回 0；数值源 C 快路 |
+| `avg()` | 平均值（复用 `sum()/len()`）；空数据抛 `ValueError` |
+| `count()` | 元素总数（等价 `len(self)`） |
 
 ## 流式算子（裸 generator，向后兼容）
 
 | 方法 | 说明 |
 | --- | --- |
-| `map(func)` | 对每元素应用 func |
-| `filter(predicate)` | 保留 predicate 为真的 |
+| `map(func)` | 对每元素应用 func。int 源 + 已编译后端返回可链式 `FastListResult`；其他源返回裸 generator |
+| `filter(predicate)` | 保留 predicate 为真的。返回类型同 `map` |
 | `reduce(func, initial=None)` | 流式聚合，O(1) 内存 |
 | `slice(start=None, stop=None, step=None)` | 包装 `itertools.islice`，不支持负数 |
 | `distinct()` | 数值内存源 C 哈希、保留首次出现；其他源按量级排序或分桶，顺序随路径而定 |
@@ -79,7 +98,7 @@ BigArrayList(source, *, config=None, raise_custom=False)
 | `group_by(key_func)` | `yield (key, list)`，小数据全局合并 |
 | `count_if(predicate) -> int` | 条件计数，O(1) 内存 |
 
-> ⚠️ 这些方法返回**裸 generator**，不能 `.filter().map()` 链式调用。
+> ⚠️ 不满足数值快路条件时这些方法返回**裸 generator**，不能 `.filter().map()` 链式调用。
 > 要链式组合请用下面的 `.lazy()`。
 
 ## 链式 API（新）：`.lazy()` → `LazyChain`
@@ -118,6 +137,9 @@ result = (arr.lazy()
 | `reduce(func, initial=None)` | 聚合值 | 流式聚合 |
 | `count_if(predicate)` | `int` | 条件计数 |
 | `count()` | `int` | 总数 |
+| `min(key=None, default=None)` / `max(key=None, default=None)` | 元素 / default | 空流返回 default |
+| `sum()` | 聚合值 | 空流返回 0 |
+| `avg()` | `float` | 空流抛 `ValueError` |
 | `first(default=None)` | 元素 / default | 取第一个；空流返回 default |
 
 `LazyChain` 也支持迭代协议：`for x in chain` / `list(chain)` 等价于 `.collect()`。
@@ -153,15 +175,21 @@ arr = BigArrayList(data, config=cfg)
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `linear_parallel_threshold` | `1_000_000` | 数据量 ≥ 此值才走多进程查找 |
-| `chunk_size_map` | `None` | 内存排序分块映射表；`None` 用内置默认 |
+| `linear_parallel_threshold` | `1_000_000` | 数据量 ≥ 此值才考虑多进程查找/排序 |
+| `parallel_chunk_min_size` | `65_536` | 多进程路径的单块下限（条数）；块大小 = max(该值, n // (workers×4)) |
+| `memory_parallel_sort_enabled` | `False` | 中数据内存并行排序开关（默认关，直接 `sorted()`） |
 | `external_sort_chunk_target` | `32` | 外部排序目标块数（32 路归并） |
 | `external_sort_min_chunk` | `100_000` | 每块至少 10 万条 |
 | `external_sort_max_chunk` | `5_000_000` | 每块最多 500 万条 |
 | `external_sort_threshold` | `1_000_000` | 数据量 ≥ 此值才走外部排序 |
-| `external_sort_streaming_merge` | `True` | **归并模式**：`True`=逐条 load（低内存，默认）；`False`=整块 load（快 3~5 倍，内存 ≈ 总量） |
+| `external_sort_streaming_merge` | `True` | **归并模式**：`True`=流式读帧（低内存，默认）；`False`=整块 load（快 3~5 倍，内存 ≈ 总量） |
+| `external_sort_pipeline_depth` | `None` | 排序流水线深度；`None` 自动 = max(2, 2×workers) |
+| `pickle_batch_size` | `4096` | 内部临时文件批量帧的每批元素数 |
+| `distinct_hash_bucketing_enabled` | `True` | 大数据 distinct 是否走哈希分桶（O(n)，不保序）；`False` 走排序去重（保首次出现） |
 | `bucket_max_count` | `1024` | 桶数上限（文件描述符约束） |
 | `bucket_file_buffer_size` | `64 * 1024` | 每个桶文件的读写缓冲（字节），避免数百桶叠加数 GB 内存 |
+| `fast_parallel_threshold` | `1_000_000` | int 源 sum/min/max 切 prange 多线程的阈值 |
+| `fast_parallel_threads` | `0` | 并行线程数；`0` 自动（OpenMP 默认 = 逻辑核数） |
 
 类级方法：
 

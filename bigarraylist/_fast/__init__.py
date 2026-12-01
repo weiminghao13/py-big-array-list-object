@@ -29,8 +29,6 @@ __all__ = [
     "encode_int64",
     "fast_contains",
     "fast_find_indices",
-    "fast_float64",
-    "fast_int64",
     "fast_numeric",
     "merge_numeric_files",
     "try_build_float64",
@@ -138,51 +136,10 @@ class FastListResult:
         return functools.reduce(lambda a, b: a + b, self._items, 0)
 
 
-def _fast_numeric(obj: Any, builder: Callable[[list[Any]], Any | None]) -> Any | None:
-    """BigArrayList 的数值源（int/float 混合）→ 紧凑数组；不满足返回 None。
-
-    优先按原顺序试 int 后端（更省内存），任一元素转 int64 失败再试 float 后端。
-    """
-    if not (FAST_BACKEND_AVAILABLE or FLOAT_BACKEND_AVAILABLE):
-        return None
-    src = obj._get_source()
-    if isinstance(src, (list, tuple)):
-        data = src if isinstance(src, list) else list(src)
-        if FAST_BACKEND_AVAILABLE:
-            fast = try_build_int64(data)
-            if fast is not None:
-                return fast
-        return builder(data)
-    return None
-
-
-def fast_int64(obj: Any) -> Any | None:
-    """BigArrayList 的 int 源 → Int64Array 快路径实例；不满足条件返回 None。
-
-    供 _api.py 各算子入口统一调用：源必须是 list/tuple 且元素全为
-    可放入 int64 的 int（bool 语义不同，from_list 转换时被拒）。
-    """
-    if not FAST_BACKEND_AVAILABLE:
-        return None
-    src = obj._get_source()
-    if isinstance(src, (list, tuple)):
-        return try_build_int64(src if isinstance(src, list) else list(src))
-    return None
-
-
-def fast_float64(obj: Any) -> Any | None:
-    """BigArrayList 的数值源 → Float64Array 快路径实例；不满足条件返回 None。
-
-    全 int 源已被 fast_int64 覆盖（调用方应先试 fast_int64）；
-    本入口专门服务含 float 的混合数值源。
-    """
-    return _fast_numeric(obj, try_build_float64)
-
-
 def fast_numeric(obj: Any) -> Any | None:
     """统一探测入口：int 源 → Int64Array，含 float 源 → Float64Array。
 
-    sum/min/max/sort 等数值算子应统一走本入口（第四步起取代直接调 fast_int64）。
+    sum/min/max/sort 等数值算子应统一走本入口。
 
     结果按 (源id, 源长度) 缓存在实例上：连续调用多个数值算子只付一次
     O(n) 转换成本。源被替换或长度变化（增删元素）时缓存自动失效；

@@ -339,3 +339,37 @@ def test_disk_non_numeric_sort_does_not_use_c_merge(monkeypatch) -> None:
     )
     arr = BigArrayList.from_stream(iter(values), config=cfg)
     assert list(arr.sort()) == sorted(values)
+
+
+# ==================== Float64Array 快路门控回归 ====================
+# map/filter/reduce/count_if 快路与 py_*_parallel 仅 Int64Array 实现；
+# float 源必须回退通用路径，而不是对 Float64Array 调不存在的方法抛 AttributeError。
+
+
+def test_float_source_map_filter_reduce_countif_fallback() -> None:
+    """float 源的 map/filter/reduce/count_if 走通用路径：结果正确、不抛 AttributeError。"""
+    data = [1.5, 2.5, 3.5, -1.5]
+    arr = BigArrayList(data)
+    assert list(arr.map(lambda x: x * 2)) == [x * 2 for x in data]
+    assert list(arr.filter(lambda x: x > 1.5)) == [2.5, 3.5]
+    assert arr.reduce(lambda a, b: a + b) == sum(data)
+    assert arr.count_if(lambda x: x > 0) == 3
+
+
+def test_float_source_large_aggregates_serial_fallback() -> None:
+    """>= fast_parallel_threshold 的 float 源回退串行 C 聚合：结果正确、不抛 AttributeError。"""
+    data = [1.5] * 1_000_001
+    arr = BigArrayList(data)
+    assert arr.sum() == 1_000_001 * 1.5
+    assert arr.min() == 1.5
+    assert arr.max() == 1.5
+    assert arr.avg() == 1.5
+
+
+def test_int_source_fast_path_still_returns_fast_list_result() -> None:
+    """门控只收紧 float 源：int 源 map/filter 仍走 Int64Array 快路返回 FastListResult。"""
+    from bigarraylist._fast import FastListResult
+
+    arr = BigArrayList([3, 1, 2])
+    assert isinstance(arr.map(lambda x: x * 2), FastListResult)
+    assert isinstance(arr.filter(lambda x: x > 1), FastListResult)

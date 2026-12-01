@@ -39,11 +39,6 @@ class BigArrayConfig:
     # （适合"CPU 核数多 + 元素比较贵"的场景）。
     memory_parallel_sort_enabled: bool = False
 
-    # ===== 内存排序分块 =====
-    # 内存多进程排序的单块大小映射表（数据量 -> 块大小）
-    # 100k→100/块、1M→300/块、10M→800/块、100M→1000/块
-    chunk_size_map: dict[int, int] | None = None  # None → 用默认 _DEFAULT_CHUNK_MAP
-
     # ===== 外部排序 =====
     # 目标块数：32 路归并，heapq.merge 效率最高
     external_sort_chunk_target: int = 32
@@ -110,12 +105,3 @@ class BigArrayConfig:
     def reset_default(cls) -> None:
         """恢复类级默认值为内置默认。"""
         cls._default = None
-
-
-# 内存排序分块大小默认映射（不变于重构前）
-_DEFAULT_CHUNK_MAP: dict[int, int] = {
-    100_000: 100,  # 十万级 → 100 条/块
-    1_000_000: 300,  # 百万级 → 300 条/块
-    10_000_000: 800,  # 千万级 → 800 条/块
-    100_000_000: 1_000,  # 亿级   → 1000 条/块
-}

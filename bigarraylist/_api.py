@@ -18,6 +18,7 @@ from typing import Any, TypeVar
 from ._fast import (
     NO_INITIAL,
     FastListResult,
+    Int64Array,
     fast_contains,
     fast_find_indices,
     fast_numeric,
@@ -66,6 +67,20 @@ def _iter_distinct_indices(source: Any, indices: list[int]) -> Generator[Any, No
     """按首次出现下标产出原元素，保留混合数值源的元素类型。"""
     for i in indices:
         yield source[i]
+
+
+def _is_int64(fast: Any) -> bool:
+    """并行聚合快路（py_*_parallel）仅 Int64Array 实现；Float64Array 走串行 C 版。"""
+    return Int64Array is not None and isinstance(fast, Int64Array)
+
+
+def _int_fast(obj: Any) -> Any | None:
+    """map/filter/reduce/count_if 快路探测：仅 Int64Array 后端支持。
+
+    Float64Array 未实现这批方法，float 源返回 None，调用方回退通用 Python 路径。
+    """
+    fast = fast_numeric(obj)
+    return fast if _is_int64(fast) else None
 
 
 class BigArrayList(BaseBigArrayList):
@@ -148,7 +163,8 @@ class BigArrayList(BaseBigArrayList):
             - from_stream：边读边写临时文件，内存 O(1)，可处理远超内存的数据
 
         落盘后数据可重复迭代（_fresh_iter 从磁盘读），所有算子正常工作。
-        元素必须可 pickle（落盘要求）。
+        落盘格式：纯数值批走 int64/float64 二进制帧（零 pickle），
+        混合/非数值批回退 pickle 帧——非数值元素仍须可 pickle。
 
         参数：
             source:       任意可迭代对象（通常是 generator/iterator）
@@ -518,10 +534,11 @@ class BigArrayList(BaseBigArrayList):
     def map(self, func: Callable[[T], U]) -> Generator[U, None, None]:
         """惰性变换：对每个元素应用 func，产出结果流（裸 generator）。
 
-        数值源 + Cython 后端可用时走 C 级循环快路径（返回可链式的 FastListResult）。
+        int 源 + Cython 后端可用时走 C 级循环快路径（返回可链式的 FastListResult）；
+        float 源回退通用路径。
         """
         self._v_callable("func", func)
-        fast = fast_numeric(self)
+        fast = _int_fast(self)
         if fast is not None:
             return FastListResult(fast.py_map(func))  # type: ignore[return-value]
         return self._map_iter(func)
@@ -529,10 +546,11 @@ class BigArrayList(BaseBigArrayList):
     def filter(self, predicate: Callable[[T], bool]) -> Generator[T, None, None]:
         """惰性过滤：只产出 predicate(item) 为真的元素（裸 generator）。
 
-        数值源 + Cython 后端可用时走 C 级循环快路径（返回可链式的 FastListResult）。
+        int 源 + Cython 后端可用时走 C 级循环快路径（返回可链式的 FastListResult）；
+        float 源回退通用路径。
         """
         self._v_callable("predicate", predicate)
-        fast = fast_numeric(self)
+        fast = _int_fast(self)
         if fast is not None:
             return FastListResult(fast.py_filter(predicate))  # type: ignore[return-value]
         return self._filter_iter(predicate)
@@ -540,7 +558,7 @@ class BigArrayList(BaseBigArrayList):
     def reduce(self, func: Callable[[U, T], U], initial: U | None = None) -> U:
         """流式聚合：acc = func(acc, item)，逐元素累加，返回最终 acc。"""
         self._v_callable("func", func)
-        fast = fast_numeric(self)
+        fast = _int_fast(self)
         if fast is not None:
             return fast.py_reduce(func, NO_INITIAL if initial is None else initial)  # type: ignore[no-any-return]
         return self._reduce(func, initial=initial)
@@ -595,7 +613,7 @@ class BigArrayList(BaseBigArrayList):
     def count_if(self, predicate: Callable[[T], bool]) -> int:
         """流式条件计数：统计 predicate(item) 为真的元素个数。"""
         self._v_callable("predicate", predicate)
-        fast = fast_numeric(self)
+        fast = _int_fast(self)
         if fast is not None:
             return fast.py_count_if(predicate)  # type: ignore[no-any-return]
         return self._count_if(predicate)
@@ -620,7 +638,7 @@ class BigArrayList(BaseBigArrayList):
                 if len(fast) == 0:
                     return default  # 空数据：快路径 py_min 返回 None，需对齐 default 语义
                 cfg = self._get_config()
-                if len(fast) >= cfg.fast_parallel_threshold:
+                if len(fast) >= cfg.fast_parallel_threshold and _is_int64(fast):
                     return fast.py_min_parallel(cfg.fast_parallel_threads)  # type: ignore[no-any-return]
                 return fast.py_min()  # type: ignore[no-any-return]
         return self._min(key=key, default=default)
@@ -644,7 +662,7 @@ class BigArrayList(BaseBigArrayList):
                 if len(fast) == 0:
                     return default  # 空数据：快路径 py_max 返回 None，需对齐 default 语义
                 cfg = self._get_config()
-                if len(fast) >= cfg.fast_parallel_threshold:
+                if len(fast) >= cfg.fast_parallel_threshold and _is_int64(fast):
                     return fast.py_max_parallel(cfg.fast_parallel_threads)  # type: ignore[no-any-return]
                 return fast.py_max()  # type: ignore[no-any-return]
         return self._max(key=key, default=default)
@@ -660,7 +678,8 @@ class BigArrayList(BaseBigArrayList):
         fast = fast_numeric(self)
         if fast is not None:
             cfg = self._get_config()
-            if len(fast) >= cfg.fast_parallel_threshold:
+            # py_sum_parallel 仅 Int64Array 实现；float 源（含 >= 阈值）走串行 C 版
+            if len(fast) >= cfg.fast_parallel_threshold and _is_int64(fast):
                 return fast.py_sum_parallel(cfg.fast_parallel_threads)
             return fast.py_sum()
         return self._sum()

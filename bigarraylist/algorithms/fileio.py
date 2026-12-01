@@ -63,16 +63,6 @@ def batched_file_iter(f: IO[bytes]) -> Iterator[Any]:
         yield from batch
 
 
-def item_file_iter(f: IO[bytes]) -> Iterator[T]:
-    """逐条 pickle 格式文件迭代器（兼容旧格式 / 整块模式）。"""
-    load = pickle.load
-    while True:
-        try:
-            yield load(f)
-        except EOFError:
-            return
-
-
 # ==================== 自描述二进制帧（方案②：数值流零 pickle）====================
 # 帧布局：tag(1B) + body
 #   0x00 int64   : count(4B LE) + count*8B 载荷（原生字节序）
@@ -167,17 +157,6 @@ def dump_sorted_frames_kind(
     return kind
 
 
-def dump_sorted_frames(
-    items: list[Any],
-    f: IO[bytes],
-    *,
-    batch_size: int = 4096,
-    reverse: bool = False,
-) -> bool:
-    """整批纯数值走 C 排序和二进制帧；非纯数值返回 False。"""
-    return dump_sorted_frames_kind(items, f, batch_size=batch_size, reverse=reverse) >= 0
-
-
 def frames_iter(f: IO[bytes]) -> Iterator[Any]:
     """自描述帧迭代器：逐帧读回并逐条 yield，对外仍是逐条生成器。
 
@@ -212,8 +191,6 @@ __all__ = [
     "dump_batches",
     "dump_frame",
     "dump_frames",
-    "dump_sorted_frames",
     "dump_sorted_frames_kind",
     "frames_iter",
-    "item_file_iter",
 ]

@@ -84,7 +84,7 @@ class BaseBigArrayList(_CoreBase[T], CRUDMixin[T], StreamMixin[T], SortMixin[T],
 - 仅对"由 `_CoreBase` 通过 MRO 提供"的方法（`__len__` / `_fresh_iter` / `_get_config`）才加 stub（因为 `_CoreBase` 在 MRO 最前，真实实现会覆盖 stub）
 
 ### 3.4 模块级函数 pickle 要求
-- `algorithms/parallel.py` 里的 `sort_chunk` / `chunk_is_sorted` / `linear_find_in_chunk` / `bisect_find_in_chunk` **必须**是模块级函数
+- `algorithms/parallel.py` 里的 `sort_chunk` / `chunk_is_sorted` / `linear_find_in_chunk` **必须**是模块级函数
 - ProcessPoolExecutor 子进程用 spawn 方式时，pickle 找不到嵌套函数/lambda 的定义
 - 同理，`tests/test_api.py` 里供多进程 pickle 用的类要放在模块级，不能嵌套在测试函数里
 

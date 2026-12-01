@@ -3,6 +3,40 @@
 本项目所有重要变更都会记录在此文件中。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+- **float 源快路崩溃**：`map` / `filter` / `reduce` / `count_if` 与 ≥1M 的
+  `sum` / `min` / `max` 并行聚合，此前对 float 源误调用 `Float64Array` 未实现的
+  方法（`py_map` / `py_filter` / `py_reduce` / `py_count_if` / `py_*_parallel`），
+  直接抛 `AttributeError`。现在这批快路仅对 `Int64Array` 生效，float 源回退
+  通用 Python 路径（结果正确；后续可为 Float64Array 补齐对应 C 实现恢复快路）。
+  新增回归测试锁死该行为。
+
+### 清理（无引用死代码）
+- 移除 `BigArrayConfig.chunk_size_map` 字段与 `_DEFAULT_CHUNK_MAP` 常量：
+  配置项从未被任何读取点使用（⚠️ 若有外部代码传过 `chunk_size_map=...`
+  构造参数，升级后会收到 `TypeError`——该参数本来就不生效）。
+- 移除 `_fast` 的 `fast_int64` / `fast_float64` / `_fast_numeric`（统一入口
+  `fast_numeric` 已覆盖），`fileio` 的 `item_file_iter` / `dump_sorted_frames`，
+  `parallel` 的 `bisect_find_in_chunk`（及其 `algorithms` 重导出与兼容别名），
+  `Int64Array.py_map_filter_sum`，`StreamMixin._avg`，`_CoreBase._copy_iter`。
+
+### 文档
+- `docs/architecture.md`：版本头更新至 0.3.0；分层图补 `_fast` 层；
+  排序分流表对齐现行默认（内存并行排序 opt-in）；外部排序 streaming 模式
+  改为批量帧描述；新增"数值快路径"章节；临时文件清单补 `big_stream_*` /
+  `big_distinct_*`。
+- `docs/api_reference.md`：补 `length` 参数与 `from_stream`；`sort` 补
+  `key`/`reverse`；新增 `sort_numeric` / `view` / 聚合方法；`LazyChain` 终结
+  算子补 `min`/`max`/`sum`/`avg`；`BigArrayConfig` 表删 `chunk_size_map` 并补
+  齐全部现行字段。
+- README：快速开始链式示例的输出注释修正为 `[30, 40, 50, 90, 60]`；
+  质量工具（133 个测试、严格 mypy）；设计要点对齐批量帧 + C 归并；
+  项目结构补 `_fast/` / `fileio` / `_pool` / `benchmarks`。
+- `examples/demo.py` 两处预期输出注释修正；`from_stream` / `external_sort`
+  docstring 对齐批量帧格式。
+
 ## [0.3.0] - 2026-08-25
 
 ### 新增
@@ -16,6 +50,18 @@
   `count()`，单遍 O(n) O(1) 内存。BigArrayList 和 LazyChain 均支持。
 - **`__repr__`**：`print(arr)` 显示 `BigArrayList(len=1000000, source=list)`，
   不再是裸内存地址。
+- **Cython 数值快路径层（`_fast`）**：int64/float64 紧凑数组后端，`sort` /
+  `find` / `in` / `sum` / `min` / `max` / `distinct` / `is_sorted` / `view` /
+  `map` / `filter` 等算子在数值内存源上走 C 实现；结果按 (源id, 源长度) 实例级缓存。
+  `.pyd` 未编译时全部静默回退纯 Python。
+- **自描述二进制帧（`algorithms/fileio.py`）**：内部临时文件统一批量帧格式
+  （每批 `pickle_batch_size` 条），纯数值批走 int64/float64 原生字节帧零 pickle。
+- **外部排序 C 多路归并（`merge_ops`）**：streaming 模式下同类型纯数值帧在 C 层
+  归并（k 路堆），混合/非数值帧回退 `heapq.merge`；纯数值块阶段 1 直接主进程
+  C 排序落盘，不再进进程池。
+- **共享懒加载进程池（`algorithms/_pool.py`）**：进程级复用，省掉 Windows spawn
+  冷启动；早停时仍取消未启动任务，池由 atexit 兜底关闭。
+- **`view()` / `sort_numeric()`**：数值源零拷贝切片视图与显式 C 排序入口。
 
 ### 优化
 - **`find()` 真正惰性早停**：改用滑动窗口（workers*2 个飞行任务），按块顺序 yield，
@@ -23,6 +69,8 @@
   早停时剩余 chunk 白跑。
 - **构造函数简化**：移除冗余的 Generator 二次检查分支（generator 不可能有 `__len__`，
   原分支永远走不到），逻辑更清晰。
+- **内部临时文件批量帧化（P0-1）**：外部排序落盘、分桶建桶、from_stream 落盘
+  从逐条 pickle 改为批量帧，读写快 13~37 倍。
 
 ### 向后兼容
 - 所有旧 API 签名不变，`BigArrayList(source)` 行为与 0.2.0 完全一致。
