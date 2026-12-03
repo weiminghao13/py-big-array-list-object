@@ -13,6 +13,46 @@
   通用 Python 路径（结果正确；后续可为 Float64Array 补齐对应 C 实现恢复快路）。
   新增回归测试锁死该行为。
 
+### 优化
+- **`build_buckets` 三项热点修复**（1M int：1.005s → 0.773s，Python 峰值
+  139.9MB → 61.1MB）：`key_func=None` 不再走恒等 lambda（建桶与 `find` 均
+  元素直查）；整批桶缓冲直接 `pickle.dump`，免 `dump_batches` 内部重建 list
+  的那次拷贝（`_hash_bucket_distinct` 同款）；新增配置
+  `bucket_max_buffered_entries`（默认 262_144，0/负数不限）封顶所有桶批缓冲
+  的元素总数——此前峰值 = min(n, 桶数 × pickle_batch_size)，均匀数据下几乎
+  全部数据滞留内存到收尾才落盘。
+- **`chunk_is_sorted` 相邻比较 + 提前退出**：`is_sorted` 非数值进程池路径的
+  块级判断从 `chunk == sorted(chunk)`（整块排序 + O(n) 拷贝）改为相邻两两
+  比较、首次逆序立即返回 False。262k 乱序块 47.9ms → 0.0ms；全有序块
+  3.1ms → 4.2ms（纯 Python 循环比 Timsort 慢 ~36%，换取省掉整块拷贝）。
+  数值源不受影响（C 单遍检查在前）。
+- **`sample` 换 Algorithm L 跳步蓄水池抽样**：随机调用次数从 O(n)
+  （每元素一次 `randint`）降为期望 O(k·log(n/k))——1M 元素抽 100 个实测
+  200.7ms → 24.5ms（8.2x）。分布与算法 R 等价（穷举 + 段频 chi² 检验无偏）。
+  ⚠️ 同 seed 的具体输出与 0.3.0 不同（算法替换；库从不承诺跨版本锁定随机输出）。
+- **`binary_search` 数值快路不再物化 list**：`Int64Array` / `Float64Array` 新增
+  C 级 `py_bisect_range`，直接在排序副本上二分（1M int 源省掉一次 N 个 Python
+  对象的分配）。命中元素与 `target` 等值且同类型（float 源为 float）；唯一可见
+  差异：产出的是 `target` 的值而非源数组里的那个对象，源元素为 `-0.0`、`target`
+  为 `0.0` 时产出 `0.0`（`find` 的数值快路本就如此）。超出 int64 范围的 `target`
+  正常返回未命中。
+- **降序归并去掉逐元素包装**：外部排序与内存并行排序的降序归并改用
+  `heapq.merge(..., reverse=True)`，删除 `operators/sort.py` 与
+  `algorithms/external_sort.py` 里重复的 `_ReverseWrapper`。相等元素的先后顺序
+  不变（保持输入顺序，与 `sorted(..., reverse=True)` 一致）。
+- **float 源 `sum` / `min` / `max` 恢复多线程快路**：`Float64Array` 补齐
+  `py_sum_parallel` / `py_min_parallel` / `py_max_parallel`，≥ `fast_parallel_threshold`
+  的 float 源不再只能走串行 C 版。⚠️ 该量级下 float `sum` / `avg` 改为分段求和，
+  结果可能与之前的串行累加相差末位（通常更接近精确值）；`min` / `max` 的 NaN
+  语义与内置 `min` / `max` 一致。
+- **`is_sorted` 提前返回**：非数值大数据路径读流时实时检查相邻块边界，并以
+  滑动窗口（`workers × 2` 块）限制在飞行中的块数——一旦能判定无序就返回，
+  不再读取后续数据，也不会像之前那样先把整条流排进进程池。本机 3M 字符串
+  实测：块间违例 357 ms → 2 ms，块内违例 120 ms → 27 ms，完全有序 364 ms → 172 ms。
+- **切块下沉到 C**：`_parallel_find` / `is_sorted` / 内存并行排序用
+  `list(itertools.islice(...))` 取代逐元素 `append` 循环。
+- **`FastListResult.sum`** 改用内置 `sum()`（原为逐元素 lambda 的 `reduce`）。
+
 ### 清理（无引用死代码）
 - 移除 `BigArrayConfig.chunk_size_map` 字段与 `_DEFAULT_CHUNK_MAP` 常量：
   配置项从未被任何读取点使用（⚠️ 若有外部代码传过 `chunk_size_map=...`

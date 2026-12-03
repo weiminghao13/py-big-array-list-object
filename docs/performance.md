@@ -115,6 +115,7 @@ def _batched_file_iter(f):
 1. 块大小统一改为 `max(65_536, n // (workers * 4))`（与 P0-2 同一个 helper）。
 2. `chunk_is_sorted` 改为 `chunk == sorted(chunk)`——Timsort 对近似有序
    输入是 O(n)，且全程 C 速度，比纯 Python 循环快一个数量级以上。
+   **（2026-12-03 注：该项后来被 P2-1 推翻——见文末"三项热点复核"。）**
 3. `_BUFFER_DEPTH` 改为 `max(2, 2 * (max_workers or os.cpu_count() or 4))`，
    内存峰值 = O(深度 × chunk_size)，仍可控（chunk_size 由
    `choose_external_sort_chunk_size` 保证 ≤ 5M，深度 × 块数乘积用 config 封顶）。
@@ -230,7 +231,8 @@ def get_pool(max_workers=None) -> ProcessPoolExecutor:
   空分块（线程数 > 有效块数）写哨兵 `_I64_MAX` / `_I64_MIN`，再串行归约部分结果
 - sum 在 4 线程后触及内存带宽瓶颈（8 线程无进一步收益）；min/max 4 线程约 3.9x，近线性
 - API 分流：`BigArrayConfig(fast_parallel_threshold=1_000_000, fast_parallel_threads=0)`，
-  int 源数据量 >= 阈值时 `sum()/min()/max()` 自动切多线程；threads=0 用
+  数据量 >= 阈值时 `sum()/min()/max()` 自动切多线程（int 源与 float 源均适用；
+  本节表格为 int64 实测，float64 版同骨架但未单独基准）；threads=0 用
   `omp_get_max_threads()`（逻辑核数），可显式覆盖
 
 
@@ -318,3 +320,48 @@ def get_pool(max_workers=None) -> ProcessPoolExecutor:
 
 验证红线不变：AGENTS.md 第 4 节全套 + 动了并行路径实跑多进程；
 新增 NaN / 混合类型 / 越界回退 / 数值流源对拍测试。
+
+---
+
+## 三项热点复核：build_buckets / chunk_is_sorted / sample（P2-1，2026-12-03）
+
+> `--hotspots` 复盘定位的三个剩余热点，全部为纯 Python 路径（无 C 加速覆盖）。
+> 实测环境：Windows, Python 3.14.2。改动均不破坏向后兼容红线与输出分布语义。
+
+### 1. build_buckets（1M int：1.005s → 0.773s，Python 峰值 139.9MB → 61.1MB）
+
+三个叠加问题与对应修复（`algorithms/bucket.py`）：
+
+| 问题 | 修复 |
+|---|---|
+| `key_func=None` 时恒等 lambda 每元素一调 | 删掉 lambda：建桶循环 `k = item if kfunc is None else kfunc(item)`，`BucketIndex.find` 同款直查 |
+| `_flush` 把攒满的整批 list 交给 `dump_batches`，内部新建 list 逐元素重新 append 一遍 | 整批缓冲直接 `pickle.dump`（buf 恒 ≤ batch_size，帧边界与 `dump_batches` 输出一致，读侧 `batched_file_iter` 无感）；`_hash_bucket_distinct` 同款 |
+| 每桶批缓冲 4096 条且总量无上限：512 桶 × 均匀数据 = 几乎全部 1M 条滞留内存到收尾才落盘（139.9MB） | 新配置 `bucket_max_buffered_entries`（默认 262_144，0/负数不限）：超限冲刷全部非空桶，峰值封顶 ≈ 该值 + 每桶文件缓冲 |
+
+剩余耗时大头是 pickle 序列化 1M 条 `(i, key, item)` 三元组本身（计划内）。
+
+### 2. chunk_is_sorted（整块排序 → 相邻比较 + 提前退出）
+
+`chunk == sorted(chunk)`（P0-3 当年的方案）被推翻：乱序输入也要付完整 Timsort +
+O(n) 拷贝才能比较，而 is_sorted 的常见否决场景恰恰是乱序。改为相邻两两比较、
+第一对逆序立即返回 False（`algorithms/parallel.py`，`(chunk,)` 元组 pickle 约束不变）。
+262k 元素块实测：
+
+- 乱序：47.9ms → **0.0ms**（首次比较即退出）
+- 全有序：3.1ms → 4.2ms（纯 Python 字节码循环比 Timsort 的 C 比较慢 ~36%，
+  计划内取舍——省掉整块 sorted 拷贝的内存峰值，且该路径还有整块 pickle IPC 开销打底）
+
+数值源不进此路径（C 单遍检查拦截在前）。
+
+### 3. sample（算法 R → Algorithm L 跳步：1M 抽 100，200.7ms → 24.5ms，8.2x）
+
+算法 R 每个元素一次 `rng.randint`（1M ≈ 100 万次随机调用）。换成 Algorithm L
+（Li 1994，Wikipedia 版伪码）：基于次序统计量表示，阈值 W 在两次接收间恒定，
+跳过数服从几何分布、一次对数求逆算出——跳过的元素零随机调用，总随机数期望
+O(k·log(n/k))（1M 抽 100 ≈ 3 千次）。实现要点（`algorithms/sample.py`）：
+
+- `random()` 可能返回 0.0 → 重抽；`log1p(-w)` 数值更稳；`w` 舍入到 1.0 时直接接收
+- **兼容注记：同 seed 的具体输出与 0.3.0（算法 R）不同；分布不变**（见 CHANGELOG）
+- 分布等价实测（新旧对比，一次性验证脚本）：穷举 n=6/k=3 共 20 组合 × 20000 seeds，
+  chi² 分别 23.7 / 16.2（df=19，均值 19）；n=100k/k=50 × 200 runs 段频 chi²
+  17.1 / 17.6——统计上不可区分，均无偏

@@ -9,7 +9,6 @@ float 后端：Float64Array（list[int|float] 源，bool 被拒）。
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -132,8 +131,8 @@ class FastListResult:
         return FastListResult([x for x in self._items if predicate(x)])
 
     def sum(self) -> Any:
-        """终结求和（纯 Python，仅链式尾部用）。"""
-        return functools.reduce(lambda a, b: a + b, self._items, 0)
+        """终结求和（内置 sum 的 C 循环；元素不支持与 0 相加时抛 TypeError）。"""
+        return sum(self._items)
 
 
 def fast_numeric(obj: Any) -> Any | None:

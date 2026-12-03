@@ -421,6 +421,42 @@ cdef class Int64Array:
                     j -= 1
         return out
 
+    def py_bisect_range(self, object target):
+        """在已升序排列的数组上做 C 级二分查找，返回 (left, right) 命中区间。
+
+        等价于 (bisect_left(a, target), bisect_right(a, target))，但不物化
+        任何 Python 对象。target 超出 int64 范围时不可能命中，直接给空区间。
+        """
+        cdef:
+            int64_t v
+            Py_ssize_t lo, hi, mid, left, right, edge
+        edge = 0
+        try:
+            v = target
+        except OverflowError:
+            if target > 0:
+                edge = self.n
+            return (edge, edge)
+        with nogil:
+            lo = 0
+            hi = self.n
+            while lo < hi:
+                mid = lo + ((hi - lo) >> 1)
+                if self.data[mid] < v:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            left = lo
+            hi = self.n
+            while lo < hi:
+                mid = lo + ((hi - lo) >> 1)
+                if self.data[mid] <= v:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            right = lo
+        return (left, right)
+
     # ==================== 切片视图（零拷贝，第四步）====================
 
     def py_view(self, Py_ssize_t start, Py_ssize_t stop, Py_ssize_t step=1):

@@ -74,9 +74,14 @@ class BigArrayConfig:
     bucket_max_count: int = 1024
     # 每个桶文件的读写缓冲（字节）；独立于少量外部排序文件使用的 8MB 缓冲。
     bucket_file_buffer_size: int = 64 * 1024
+    # 建桶阶段所有桶批缓冲的元素总数上限：超过即冲刷全部非空桶缓冲。
+    # 没有该上限时峰值 = min(n, 桶数 × pickle_batch_size) 条
+    # （均匀分布 + 小桶数时几乎全部数据都滞留内存到收尾）；
+    # 封顶后峰值 = 该值 + 每桶文件缓冲。0 或负数 = 不限制。
+    bucket_max_buffered_entries: int = 262_144
 
     # ===== Cython 快路径多线程（第三步）=====
-    # int 快路径 sum/min/max：数据量 >= 该阈值时切换 prange 多线程版本
+    # int/float 快路径 sum/min/max：数据量 >= 该阈值时切换 prange 多线程版本
     # （小数据并行开销大于收益，单线程 C 循环已足够快）
     fast_parallel_threshold: int = 1_000_000
     # 并行线程数：0 -> 自动（omp_get_max_threads，通常 = 逻辑核数）

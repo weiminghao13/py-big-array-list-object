@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import bisect
+import math
 import random
 import types
 
@@ -342,8 +344,9 @@ def test_disk_non_numeric_sort_does_not_use_c_merge(monkeypatch) -> None:
 
 
 # ==================== Float64Array 快路门控回归 ====================
-# map/filter/reduce/count_if 快路与 py_*_parallel 仅 Int64Array 实现；
-# float 源必须回退通用路径，而不是对 Float64Array 调不存在的方法抛 AttributeError。
+# map/filter/reduce/count_if 快路仅 Int64Array 实现；float 源必须回退通用路径，
+# 而不是对 Float64Array 调不存在的方法抛 AttributeError。
+# sum/min/max 的 py_*_parallel 两个后端都实现：float 源 >= 阈值同样走并行 C 聚合。
 
 
 def test_float_source_map_filter_reduce_countif_fallback() -> None:
@@ -356,8 +359,8 @@ def test_float_source_map_filter_reduce_countif_fallback() -> None:
     assert arr.count_if(lambda x: x > 0) == 3
 
 
-def test_float_source_large_aggregates_serial_fallback() -> None:
-    """>= fast_parallel_threshold 的 float 源回退串行 C 聚合：结果正确、不抛 AttributeError。"""
+def test_float_source_large_aggregates_parallel_c_path() -> None:
+    """>= fast_parallel_threshold 的 float 源走并行 C 聚合：结果正确、不抛 AttributeError。"""
     data = [1.5] * 1_000_001
     arr = BigArrayList(data)
     assert arr.sum() == 1_000_001 * 1.5
@@ -373,3 +376,153 @@ def test_int_source_fast_path_still_returns_fast_list_result() -> None:
     arr = BigArrayList([3, 1, 2])
     assert isinstance(arr.map(lambda x: x * 2), FastListResult)
     assert isinstance(arr.filter(lambda x: x > 1), FastListResult)
+
+
+# ==================== Float64Array 多线程聚合 ====================
+
+
+def _same_float(got: object, want: object) -> bool:
+    """float 相等判定：NaN 与 NaN 视为相等，None 只与 None 相等。"""
+    if got is None or want is None:
+        return got is want
+    assert isinstance(got, float) and isinstance(want, float)
+    return got == want or (math.isnan(got) and math.isnan(want))
+
+
+@pytest.mark.parametrize("threads", [0, 1, 2, 3, 4, 7, 64])
+@pytest.mark.parametrize(
+    "data",
+    [
+        [1.0, 3.0, 2.0, 5.0, float("nan"), 0.5, 0.25, 4.0],  # NaN 落在后一分段开头
+        [1.0, 3.0, float("nan"), 0.5],
+        [float("nan"), 1.0, 0.5],  # 首元素 NaN
+        [float("nan"), float("nan"), float("nan")],
+        [3.0, 1.0, 2.0],  # 线程数 > 元素数
+        [7.0],
+        [5.0, 4.0, 3.0, 2.0, 1.0],  # 线程数多于元素数时出现空分段
+        [float("-inf"), -3.0, float("inf"), 2.0],
+    ],
+)
+def test_float_parallel_min_max_match_serial(threads: int, data: list[float]) -> None:
+    """Float64Array 并行 min/max 与串行 C 版逐位一致（各种 NaN 位置与空分段）。
+
+    NaN 语义对齐 Python min()/max()：首元素为 NaN 时结果是 NaN，否则 NaN 被跳过；
+    NaN 不得因为落在某个线程分段的开头而污染结果。
+    """
+    a = Float64Array.from_list(data)
+    assert _same_float(a.py_min_parallel(threads), a.py_min())
+    assert _same_float(a.py_max_parallel(threads), a.py_max())
+    assert _same_float(a.py_min_parallel(threads), min(data))
+    assert _same_float(a.py_max_parallel(threads), max(data))
+
+
+def test_float_parallel_min_max_empty() -> None:
+    a = Float64Array.from_list([])
+    assert a.py_min_parallel(4) is None
+    assert a.py_max_parallel(4) is None
+
+
+def test_float_parallel_sum_matches_serial() -> None:
+    """单线程并行版与串行 C 版逐位相等；多线程版分段求和，只保证相对误差 < 1e-12。"""
+    rng = random.Random(7)
+    data = [rng.uniform(-1, 1) for _ in range(100_003)]
+    a = Float64Array.from_list(data)
+    serial = a.py_sum()
+    assert a.py_sum_parallel(1) == serial
+    for threads in (0, 2, 4, 64):
+        assert math.isclose(a.py_sum_parallel(threads), serial, rel_tol=1e-12, abs_tol=1e-12)
+    assert Float64Array.from_list([]).py_sum_parallel(4) == 0.0
+    assert Float64Array.from_list([1.0, 2.0, 3.0]).py_sum_parallel(64) == 6.0
+    assert math.isnan(Float64Array.from_list([1.0, float("nan")]).py_sum_parallel(2))
+
+
+def test_float_api_aggregates_with_low_threshold() -> None:
+    """阈值压到 1：float 源的 min/max/sum/avg 走并行分支，NaN 语义与 Python 内置一致。"""
+    cfg = BigArrayConfig(fast_parallel_threshold=1, fast_parallel_threads=4)
+    nan = float("nan")
+    assert math.isnan(BigArrayList([nan, 1.0, 2.0, 3.0, 4.0], config=cfg).min())
+    assert math.isnan(BigArrayList([nan, 1.0, 2.0, 3.0, 4.0], config=cfg).max())
+    arr = BigArrayList([1.0, 3.0, nan, 0.5, 2.0], config=cfg)
+    assert arr.min() == 0.5
+    assert arr.max() == 3.0
+    assert math.isnan(arr.sum())  # sum 不跳过 NaN，与内置 sum() 一致
+    assert BigArrayList([1.0, 2.0, 3.0, 4.0], config=cfg).sum() == 10.0
+    assert BigArrayList([1.0, 2.0, 3.0, 4.0], config=cfg).avg() == 2.5
+    assert BigArrayList([], config=cfg).min() is None
+
+
+# ==================== C 级二分 py_bisect_range ====================
+
+
+_BISECT_CASES = [
+    ([5, 1, 5, 3, 2, 5], [5, 1, 6, 0, -1]),  # 重复值 + 未命中
+    ([], [1]),
+    ([7], [7, 8]),
+    (list(range(-5, 5)), [-5, 0, 4, 5, -6]),
+    ([2, 2, 2], [2]),
+    ([1, 2, 2, 3], [2, 1, 3]),
+]
+
+
+@pytest.mark.parametrize("backend", ["int", "float"])
+@pytest.mark.parametrize(("values", "targets"), _BISECT_CASES)
+def test_c_bisect_range_matches_python_bisect(
+    backend: str, values: list[int], targets: list[int]
+) -> None:
+    """C 级二分 (left, right) 与 sorted + bisect_left/bisect_right 完全一致。"""
+    cls = Int64Array if backend == "int" else Float64Array
+    conv = int if backend == "int" else float
+    a = cls.from_list([conv(v) for v in values])
+    sorted_py = a.py_sorted_copy(False).py_to_list()
+    for t in targets:
+        tt = conv(t)
+        assert tuple(a.py_sorted_copy(False).py_bisect_range(tt)) == (
+            bisect.bisect_left(sorted_py, tt),
+            bisect.bisect_right(sorted_py, tt),
+        )
+
+
+def test_c_bisect_range_int64_out_of_range_target() -> None:
+    """超出 int64 范围的目标不可能命中：返回空区间，而不是抛 OverflowError。"""
+    big = 1 << 200
+    assert Int64Array.from_list([1, 2, 3]).py_bisect_range(big) == (3, 3)
+    assert Int64Array.from_list([1, 2, 3]).py_bisect_range(-big) == (0, 0)
+    assert Int64Array.from_list([1, 2**63 - 1]).py_bisect_range(2**63 - 1) == (1, 2)
+    assert Int64Array.from_list([-(2**63), 1]).py_bisect_range(-(2**63)) == (0, 1)
+    assert Int64Array.from_list([1, 2]).py_bisect_range(2**63) == (2, 2)
+
+
+def test_c_bisect_range_float_special_targets() -> None:
+    nan = float("nan")
+    assert Float64Array.from_list([1.0, 2.0]).py_bisect_range(nan) == (0, 0)
+    assert Float64Array.from_list([1.0, math.inf]).py_bisect_range(math.inf) == (1, 2)
+
+
+def test_binary_search_numeric_fast_path_hits_and_types() -> None:
+    """binary_search 数值快路：命中区间正确；float 源命中元素是 float（与物化 + bisect 一致）。"""
+    assert list(BigArrayList([3.0, 1.0, 3.0]).binary_search(3)) == [(1, 3.0), (2, 3.0)]
+    assert [type(v) for _, v in BigArrayList([3.0, 1.0, 3.0]).binary_search(3)] == [float, float]
+    assert list(BigArrayList([3, 1, 3]).binary_search(3)) == [(1, 3), (2, 3)]
+    assert list(BigArrayList([1, 2, 3]).binary_search(1 << 200)) == []
+    assert list(BigArrayList([1, 2, 3]).binary_search(-(1 << 200))) == []
+    assert list(BigArrayList([0, 2**63 - 1]).binary_search(2**63 - 1)) == [(1, 2**63 - 1)]
+    # target 与后端类型不兼容：退回物化 + bisect，仍能命中
+    assert list(BigArrayList([3, 1, 0]).binary_search(True)) == [(1, 1)]
+    assert list(BigArrayList([3, 1, 0]).binary_search(1.0)) == [(1, 1)]
+    assert list(BigArrayList([3.0, 1.0, 0.0]).binary_search(False)) == [(0, 0.0)]
+
+
+# ==================== FastListResult.sum ====================
+
+
+def test_fast_list_result_sum() -> None:
+    from bigarraylist._fast import FastListResult
+
+    assert FastListResult([1, 2, 3]).sum() == 6
+    assert FastListResult([]).sum() == 0
+    assert FastListResult([1.5, 2.5]).sum() == 4.0
+    with pytest.raises(TypeError):
+        FastListResult(["a", "b"]).sum()
+    arr = BigArrayList([1, 2, 3, 4])
+    assert isinstance(arr.map(lambda x: x), FastListResult)
+    assert arr.map(lambda x: x * 2).sum() == 20

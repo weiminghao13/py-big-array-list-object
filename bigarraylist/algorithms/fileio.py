@@ -33,7 +33,13 @@ T = TypeVar("T")
 
 
 def dump_batches(items: Iterable[T], f: IO[bytes], batch_size: int = 4096) -> None:
-    """把 items 按 batch_size 分批 pickle.dump 到 f（批量帧格式）。"""
+    """把 items 按 batch_size 分批 pickle.dump 到 f（批量帧格式）。
+
+    内部会新建 list 逐元素重新收集（一次额外拷贝）。调用方若已自行
+    攒出整批 list（如 build_buckets / _hash_bucket_distinct 的桶缓冲，
+    攒满 batch_size 才 flush），直接对该 list pickle.dump 一次即可，
+    免去这次拷贝（P2-1）——读侧 batched_file_iter 对帧边界无感。
+    """
     buf: list[T] = []
     append = buf.append
     dump = pickle.dump

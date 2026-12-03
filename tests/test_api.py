@@ -594,6 +594,21 @@ def test_sample_validation():
         arr.sample(True)
 
 
+def test_sample_k_equals_n_returns_all_in_order():
+    """sample(k) 当 k == N：原序返回全部元素（无替换发生）。"""
+    data = [5, 3, 8, 1, 9, 2, 7]
+    result = list(BigArrayList(data).sample(len(data), seed=42))
+    assert result == data
+
+
+def test_reservoir_sample_zero_k_returns_empty():
+    """模块级 reservoir_sample：k <= 0 返回空（公开入口上游已拒绝 k<1）。"""
+    from bigarraylist.algorithms import reservoir_sample
+
+    assert list(reservoir_sample(range(100), 0, seed=42)) == []
+    assert list(reservoir_sample(range(100), -5, seed=42)) == []
+
+
 # ==================== 二级索引 build_index ====================
 
 
@@ -723,3 +738,206 @@ def test_bucket_file_buffer_size_is_configurable(monkeypatch):
     assert observed_sizes
     assert set(observed_sizes) == {1024}
     assert BigArrayConfig().bucket_file_buffer_size == 64 * 1024
+
+
+def test_build_buckets_many_flushes_stay_correct():
+    """小 batch + 小总缓冲上限：多次跨桶冲刷后 find / find_by_bucket 仍全对。
+
+    bucket_max_buffered_entries 频繁触发"冲刷全部非空桶"，桶文件里会
+    混有大量不足一批的小帧——读侧必须不受帧边界影响。
+    """
+    from bigarraylist import BigArrayConfig, build_buckets
+
+    data = list(range(2000))
+    cfg = BigArrayConfig(pickle_batch_size=8, bucket_max_buffered_entries=32)
+    with build_buckets(data, len(data), num_buckets=8, config=cfg) as idx:
+        # key_func=None（元素本身作 key）：无恒等 lambda 的直查路径
+        for target in (0, 1, 1234, 1999):
+            assert list(idx.find(target)) == [(target, target)]
+        assert list(idx.find(-1)) == []
+        # 所有桶拼回 = 原数据（按全局下标排序）
+        pairs: list[tuple[int, int]] = []
+        for b in range(idx.num_buckets):
+            pairs.extend(idx.find_by_bucket(b))
+        assert [item for _i, item in sorted(pairs)] == data
+
+
+def test_build_buckets_with_key_func_and_cap():
+    """带 key_func + 总缓冲上限：find 按 key 语义命中全部记录。"""
+    from bigarraylist import BigArrayConfig, build_buckets
+
+    users = [_User(i % 7, f"name_{i}") for i in range(500)]
+    cfg = BigArrayConfig(pickle_batch_size=8, bucket_max_buffered_entries=24)
+    with build_buckets(
+        users, len(users), key_func=lambda u: u.id, num_buckets=4, config=cfg
+    ) as idx:
+        expected = [(i, u) for i, u in enumerate(users) if u.id == 3]
+        assert list(idx.find(_User(3, "target"))) == expected
+
+
+# ==================== 非数值源升/降序：heapq.merge 原生 reverse 归并 ====================
+
+
+@pytest.mark.parametrize("key", [None, len])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sort_non_numeric_external_and_memory_parallel(key, reverse):
+    """非数值源排序（外部排序 + 内存并行两条多块归并路径）与 sorted() 逐元素一致。
+
+    数据里故意放大量等长字符串：验证 key 相等时元素的先后顺序与
+    sorted(..., reverse=reverse) 相同——归并对相等元素保持输入顺序。
+    """
+    from bigarraylist import BigArrayConfig
+
+    words = [
+        "pear",
+        "apple",
+        "orange",
+        "apple",
+        "fig",
+        "banana",
+        "kiwi",
+        "date",
+        "fig",
+        "lime",
+        "plum",
+        "pea",
+    ]
+    values = words * 7
+
+    ext_cfg = BigArrayConfig(
+        external_sort_threshold=2, external_sort_min_chunk=4, external_sort_chunk_target=4
+    )
+    ext = BigArrayList.from_stream(iter(values), config=ext_cfg)
+    assert list(ext.sort(key=key, reverse=reverse)) == sorted(values, key=key, reverse=reverse)
+
+    mem_cfg = BigArrayConfig(
+        linear_parallel_threshold=2, memory_parallel_sort_enabled=True, parallel_chunk_min_size=4
+    )
+    mem = BigArrayList(list(values), config=mem_cfg)
+    assert list(mem.sort(key=key, reverse=reverse)) == sorted(values, key=key, reverse=reverse)
+
+
+# ==================== is_sorted 提前返回（假进程池，不依赖真实子进程）====================
+
+
+class _SyncPool:
+    """同步执行的假进程池：submit 立即算完并返回已完成的 Future，同时记录提交次数。
+
+    签名对齐 ProcessPoolExecutor.submit(fn, *args)：库里以 submit(fn, (chunk,)) 形式
+    调用（单个位置参数就是参数元组），由 worker 自己解包。
+    """
+
+    def __init__(self):
+        from concurrent.futures import Future
+
+        self._future_cls = Future
+        self.chunks = []
+
+    def submit(self, fn, *args):
+        fut = self._future_cls()
+        fut.set_result(fn(*args))
+        self.chunks.append(args)
+        return fut
+
+
+def _is_sorted_cfg():
+    from bigarraylist import BigArrayConfig
+
+    # 阈值压低 + 每 4 个元素一块：几十条数据即可走出多块并行路径
+    return BigArrayConfig(linear_parallel_threshold=8, parallel_chunk_min_size=4)
+
+
+def _use_sync_pool(monkeypatch):
+    pool = _SyncPool()
+    monkeypatch.setattr("bigarraylist.operators.sort.get_pool", lambda max_workers=None: pool)
+    return pool
+
+
+def test_is_sorted_large_path_sorted_input_submits_all_chunks(monkeypatch):
+    pool = _use_sync_pool(monkeypatch)
+    values = [f"item{i:03d}" for i in range(20)]
+    assert BigArrayList(values, config=_is_sorted_cfg()).is_sorted() is True
+    assert len(pool.chunks) == 5  # 20 个元素 / 4 每块
+
+
+def test_is_sorted_large_path_equal_boundary_values_are_sorted(monkeypatch):
+    """块尾 == 下一块头不算逆序。"""
+    _use_sync_pool(monkeypatch)
+    values = ["a", "a", "b", "b", "b", "c", "c", "d", "d", "e"]
+    assert BigArrayList(values, config=_is_sorted_cfg()).is_sorted() is True
+
+
+def test_is_sorted_large_path_stops_at_cross_chunk_violation(monkeypatch):
+    """块内都有序、块间不衔接：读到出界的那一块就返回，后续数据不再提交。"""
+    pool = _use_sync_pool(monkeypatch)
+    # 前 8 个元素有序（2 块）；第 9 个元素比前一块尾小
+    values = [f"item{i:03d}" for i in range(8)] + [f"item{i:03d}" for i in range(30)]
+    assert BigArrayList(values, config=_is_sorted_cfg()).is_sorted() is False
+    assert len(pool.chunks) == 2  # 第 3 块只读取不提交
+
+
+def test_is_sorted_large_path_stops_after_unsorted_chunk_result(monkeypatch):
+    """块内无序：worker 判出结果的块之后不再继续读取。"""
+    pool = _use_sync_pool(monkeypatch)
+    values = ["b", "a", "c", "d"] + [f"item{i:03d}" for i in range(16)]
+    assert BigArrayList(values, config=_is_sorted_cfg()).is_sorted() is False
+    assert len(pool.chunks) == 1
+
+
+class _LazyPool:
+    """结果延迟到主线程等待时才就绪的假进程池：模拟"读得比 worker 判得快"。
+
+    记录提交次数与在飞行块数的峰值，用于验证滑动窗口。
+    """
+
+    def __init__(self):
+        from concurrent.futures import Future
+
+        pool = self
+        self.submitted = 0
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+        class _LazyFuture(Future):
+            def result(self, timeout=None):
+                if not self.done():
+                    pool.in_flight -= 1
+                    self.set_result(True)
+                return super().result(timeout)
+
+        self._future_cls = _LazyFuture
+
+    def submit(self, fn, *args):
+        fut = self._future_cls()
+        self.submitted += 1
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        return fut
+
+
+def test_is_sorted_large_path_sliding_window_caps_in_flight_chunks(monkeypatch):
+    """在飞行的块数不超过 workers*2：不会把整条流一次读完排进队列。"""
+    pool = _LazyPool()
+    monkeypatch.setattr("bigarraylist.operators.sort.get_pool", lambda max_workers=None: pool)
+    values = [f"item{i:03d}" for i in range(16)]  # 4 块
+    # max_workers=1 -> 窗口 = max(2, 1*2) = 2
+    assert BigArrayList(values, config=_is_sorted_cfg()).is_sorted(max_workers=1) is True
+    assert pool.submitted == 4
+    assert pool.max_in_flight == 2
+
+
+# ==================== chunk_is_sorted（相邻比较 + 提前退出）====================
+
+
+def test_chunk_is_sorted_direct_cases():
+    """相邻比较实现的基本正确性：提前退出不误判。"""
+    from bigarraylist.algorithms.parallel import chunk_is_sorted
+
+    assert chunk_is_sorted(([],)) is True  # 空
+    assert chunk_is_sorted(([1],)) is True  # 单元素
+    assert chunk_is_sorted(([1, 2, 3],)) is True
+    assert chunk_is_sorted(([1, 1, 1],)) is True  # 全相等不算逆序
+    assert chunk_is_sorted(([1, 2, 3, 0],)) is False  # 尾部逆序
+    assert chunk_is_sorted(([3, 1, 2, 3, 4],)) is False  # 头部逆序
+    assert chunk_is_sorted((["a", "b", "c"],)) is True
+    assert chunk_is_sorted((["a", "b", "a"],)) is False

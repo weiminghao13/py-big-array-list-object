@@ -16,12 +16,13 @@ from __future__ import annotations
 import functools
 import itertools
 import os
+import pickle
 import tempfile
 from collections.abc import Callable, Generator, Iterable, Iterator
 from typing import Any, Generic, TypeVar
 
 from ..algorithms.bucket import _choose_num_buckets
-from ..algorithms.fileio import batched_file_iter, dump_batches
+from ..algorithms.fileio import batched_file_iter
 from ..config import BigArrayConfig
 from ..utils.scale import HUNDRED_THOUSAND
 
@@ -144,7 +145,7 @@ class StreamMixin(Generic[T]):
         """P1-1：哈希分桶去重大数据路径（O(n)，省掉 O(n log n) 排序）。
 
         阶段 1：流式分桶落盘——hash(item) % 桶数决定桶，攒满一批按批量帧
-          格式落盘（复用 fileio 的 P0-1 设施），内存 O(batch_size)
+          格式落盘（读侧复用 fileio 的 batched_file_iter），内存 O(batch_size)
         阶段 2：逐桶 load 进内存 set 去重，按桶顺序产出
           （桶内保留首次出现相对顺序；整体不保序）
 
@@ -176,7 +177,9 @@ class StreamMixin(Generic[T]):
                         )
                         paths[b] = tmp.name
                         files[b] = tmp
-                    dump_batches(buf, files[b], batch_size)
+                    # buf 恒 == batch_size（攒满即 dump），整批直接 pickle，
+                    # 免去 dump_batches 内部重建 list 的拷贝
+                    pickle.dump(buf, files[b], protocol=pickle.HIGHEST_PROTOCOL)
                     bufs[b] = []
             # 冲刷所有桶的残余缓冲（桶数据量可能小于一个批）
             for b in range(num_buckets):
@@ -190,7 +193,7 @@ class StreamMixin(Generic[T]):
                         )
                         paths[b] = tmp.name
                         files[b] = tmp
-                    dump_batches(bufs[b], files[b], batch_size)
+                    pickle.dump(bufs[b], files[b], protocol=pickle.HIGHEST_PROTOCOL)
                     bufs[b] = []
             for b in range(num_buckets):
                 if files[b] is not None:

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future
@@ -78,18 +79,13 @@ class SearchMixin(Generic[T]):
 
         pool = get_pool(max_workers)
         in_flight: deque[Future[list[tuple[int, T]]]] = deque()
-        chunk: list[T] = []
         current_index = 0
         source_exhausted = False
 
         def _submit_chunk() -> None:
             """从 data 读一个 chunk 并提交到进程池。"""
-            nonlocal chunk, current_index, source_exhausted
-            chunk = []
-            for item in data:
-                chunk.append(item)
-                if len(chunk) >= chunk_size:
-                    break
+            nonlocal current_index, source_exhausted
+            chunk = list(itertools.islice(data, chunk_size))
             if not chunk:
                 source_exhausted = True
                 return

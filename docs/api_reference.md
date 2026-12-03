@@ -57,7 +57,7 @@ BigArrayList(source, *, config=None, raise_custom=False, length=None)
 | `binary_search(target, max_workers=None)` | 排序后下标 |
 | `bucket_find(target, key_func=None, num_buckets=None, max_workers=None)` | 哈希分桶，原始下标，**每次重建桶** |
 | `build_buckets(key_func=None, num_buckets=None) -> BucketIndex` | 建桶一次，多次 `find` 复用（见下） |
-| `sample(k, seed=None)` | 蓄水池抽样 k 个 |
+| `sample(k, seed=None)` | 蓄水池抽样 k 个（Algorithm L 跳步，期望 O(k·log(n/k)) 次随机调用） |
 | `build_index(key_func=None) -> dict` | `dict[key] -> list[下标]` |
 | `auto_find(target, key_func=None, num_buckets=None, max_workers=None)` | 单次线性/并行查找，不建桶；`num_buckets` 仅兼容旧签名 |
 
@@ -79,8 +79,8 @@ BigArrayList(source, *, config=None, raise_custom=False, length=None)
 
 | 方法 | 说明 |
 | --- | --- |
-| `min(key=None, default=None)` / `max(key=None, default=None)` | 返回最小/最大元素；空数据返回 `default`；数值源 C 快路（并行版仅 int 源） |
-| `sum()` | 求和；空数据返回 0；数值源 C 快路 |
+| `min(key=None, default=None)` / `max(key=None, default=None)` | 返回最小/最大元素；空数据返回 `default`；数值源 C 快路（≥ `fast_parallel_threshold` 切多线程，int/float 源均支持；NaN 语义同内置 `min`/`max`） |
+| `sum()` | 求和；空数据返回 0；数值源 C 快路。float 源 ≥ `fast_parallel_threshold` 时分段并行求和，结果可能与串行累加相差末位 |
 | `avg()` | 平均值（复用 `sum()/len()`）；空数据抛 `ValueError` |
 | `count()` | 元素总数（等价 `len(self)`） |
 
@@ -188,7 +188,8 @@ arr = BigArrayList(data, config=cfg)
 | `distinct_hash_bucketing_enabled` | `True` | 大数据 distinct 是否走哈希分桶（O(n)，不保序）；`False` 走排序去重（保首次出现） |
 | `bucket_max_count` | `1024` | 桶数上限（文件描述符约束） |
 | `bucket_file_buffer_size` | `64 * 1024` | 每个桶文件的读写缓冲（字节），避免数百桶叠加数 GB 内存 |
-| `fast_parallel_threshold` | `1_000_000` | int 源 sum/min/max 切 prange 多线程的阈值 |
+| `bucket_max_buffered_entries` | `262_144` | 建桶阶段所有桶批缓冲的元素总数上限，超限冲刷全部非空桶；0/负数不限 |
+| `fast_parallel_threshold` | `1_000_000` | int/float 源 sum/min/max 切 prange 多线程的阈值 |
 | `fast_parallel_threads` | `0` | 并行线程数；`0` 自动（OpenMP 默认 = 逻辑核数） |
 
 类级方法：

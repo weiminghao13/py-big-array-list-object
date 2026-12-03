@@ -9,22 +9,25 @@
 
 MapReduce 核心思想落地：相同 key 一定在同一个桶 → 查找时只需扫一个桶。
 
-性能（P0-1 / P1-3）：
+性能（P0-1 / P1-3 / P2-1）：
     - 建桶按批量帧格式落盘（每批 pickle_batch_size 条），比逐条快 5~10x
     - 桶内记录 (i, key, item)，find 直接比 key，不再对每条重算 key_func
     - 桶号 → 路径的 dict 在建桶时维护，find 定位 O(1)（不再逐个正则解析文件名）
+    - 整批缓冲直接 pickle.dump（免重建拷贝）；所有桶缓冲总量受
+      bucket_max_buffered_entries 封顶，防倾斜/小桶数时内存无界
 """
 
 from __future__ import annotations
 
 import math
 import os
+import pickle
 import tempfile
 from collections.abc import Callable, Generator, Iterable
 from typing import Any, Generic, TypeVar
 
 from ..config import BigArrayConfig
-from .fileio import batched_file_iter, dump_batches
+from .fileio import batched_file_iter
 
 T = TypeVar("T")
 
@@ -52,7 +55,7 @@ class BucketIndex(Generic[T]):
         self,
         temp_paths: list[str],
         num_buckets: int,
-        key_func: Callable[[T], Any],
+        key_func: Callable[[T], Any] | None,
         owns_files: bool = True,
         path_by_idx: dict[int, str] | None = None,
         file_buffer_size: int = 64 * 1024,
@@ -103,7 +106,9 @@ class BucketIndex(Generic[T]):
         只扫目标桶，O(n/N) 时间；O(桶内批大小) 额外内存。
         桶内已预存 key，直接比较，不再重算 key_func（P1-3）。
         """
-        target_key = self.__key_func(target)
+        kf = self.__key_func
+        # key_func=None 表示恒等（key 即元素本身），免一次函数调用
+        target_key = target if kf is None else kf(target)
         target_bucket = hash(target_key) % self.__num_buckets
 
         # O(1) 定位目标桶（不存在 → 该桶为空）
@@ -178,13 +183,14 @@ def build_buckets(
     内存模型：
         - 阶段 1（建桶）：流式读，按批打包 (下标, key, 元素) pickle 落盘
         - 文件缓冲 = 桶数 × bucket_file_buffer_size（默认每桶 64KB）
-        - 元素批缓冲 = O(桶数 × pickle_batch_size)
+        - 元素批缓冲 = O(桶数 × pickle_batch_size)，总量受
+          bucket_max_buffered_entries 封顶（超限冲刷全部非空桶缓冲）
     """
     cfg = config if config is not None else BigArrayConfig.default()
-    if key_func is None:
-        key_func = lambda x: x  # noqa: E731 恒等默认值
     batch_size = cfg.pickle_batch_size
     file_buffer_size = cfg.bucket_file_buffer_size
+    # 0 或负数 = 不限制
+    max_buffered = cfg.bucket_max_buffered_entries
 
     if num_buckets is None:
         num_buckets = _choose_num_buckets(total_count, cfg.bucket_max_count)
@@ -196,17 +202,27 @@ def build_buckets(
     bucket_files: list[Any] = [None] * num_buckets
     temp_paths: list[str] = []
     path_by_idx: dict[int, str] = {}
+    pending_total = 0  # 当前滞留在所有桶缓冲里的元素总数
+
+    dump = pickle.dump
+    highest_protocol = pickle.HIGHEST_PROTOCOL
 
     def _flush(bidx: int) -> None:
+        # buf 恒 <= batch_size（攒满即 flush），直接整批 dump，
+        # 免去 dump_batches 内部重建 list 的那次拷贝（P2-1）
+        nonlocal pending_total
         buf = bucket_bufs[bidx]
         if buf and bucket_files[bidx] is not None:
-            dump_batches(buf, bucket_files[bidx], batch_size)
+            dump(buf, bucket_files[bidx], protocol=highest_protocol)
+            pending_total -= len(buf)
             buf.clear()
 
     try:
         # 阶段 1：流式分桶（每批 (下标, key, 元素) 一起落盘；key 预存供 find 复用）
+        # key_func=None 用元素本身作 key，免掉恒等 lambda 的逐元素调用开销
+        kfunc = key_func
         for i, item in enumerate(data):
-            k = key_func(item)
+            k = item if kfunc is None else kfunc(item)
             bidx = hash(k) % num_buckets
             if bucket_files[bidx] is None:
                 tmp = tempfile.NamedTemporaryFile(
@@ -219,8 +235,13 @@ def build_buckets(
                 path_by_idx[bidx] = tmp.name
                 bucket_files[bidx] = tmp
             bucket_bufs[bidx].append((i, k, item))
+            pending_total += 1
             if len(bucket_bufs[bidx]) >= batch_size:
                 _flush(bidx)
+            if 0 < max_buffered <= pending_total:
+                # 总缓冲超限：冲刷全部非空桶，内存峰值封顶（P2-1）
+                for b in range(num_buckets):
+                    _flush(b)
 
         # 冲刷所有残余缓冲并关闭文件
         for bidx in range(num_buckets):

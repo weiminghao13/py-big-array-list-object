@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import bisect as _bisect_mod
 import heapq
-from collections.abc import Callable, Generator, Iterable, Iterator
+import itertools
+from collections import deque
+from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import Future
 from typing import Any, Generic, TypeVar
 
-from .._fast import fast_numeric
+from .._fast import coerce_target, fast_numeric
 from ..algorithms._pool import default_workers, get_pool
 from ..algorithms.external_sort import external_sort
 from ..algorithms.parallel import chunk_is_sorted, sort_chunk
@@ -21,50 +24,6 @@ from ..config import BigArrayConfig
 from ..utils.scale import choose_parallel_chunk_size
 
 T = TypeVar("T")
-
-# is_sorted 小数据分支的"尚无前一个元素"哨兵：不能用 None，
-# 否则源中真含 None 时会跳过与前一个元素的比较（静默漏判）。
-_NO_PREV = object()
-
-
-class _ReverseWrapper:
-    """包装元素，比较时取反，用于 heapq.merge 降序归并。
-
-    heapq.merge 只支持升序；把每块降序排列后用本类包装，
-    __lt__ 取反 → 降序序列变成"包装升序" → merge 正常工作 →
-    解包后得到全局降序结果。
-
-    key 不为 None 时，比较的是 key(item) 而非 item 本身。
-    """
-
-    __slots__ = ("key", "value")
-
-    def __init__(self, key: Any, value: Any) -> None:
-        self.key = key
-        self.value = value
-
-    def __lt__(self, other: _ReverseWrapper) -> bool:
-        return self.key > other.key  # type: ignore[no-any-return]
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _ReverseWrapper):
-            return NotImplemented
-        return self.key == other.key  # type: ignore[no-any-return]
-
-
-def _wrap_reverse(
-    it: Iterable[T], key: Callable[[T], Any] | None
-) -> Generator[_ReverseWrapper, None, None]:
-    """把迭代器元素包装成 _ReverseWrapper（用于降序归并）。"""
-    for item in it:
-        k = key(item) if key is not None else item
-        yield _ReverseWrapper(k, item)
-
-
-def _unwrap_reverse(it: Iterable[_ReverseWrapper]) -> Generator[T, None, None]:
-    """解包 _ReverseWrapper，产出原始元素。"""
-    for wrapped in it:
-        yield wrapped.value
 
 
 class SortMixin(Generic[T]):
@@ -88,8 +47,9 @@ class SortMixin(Generic[T]):
     def is_sorted(self, max_workers: int | None = None) -> bool:
         """判断数据是否已按升序排列。
 
-        数值内存源用 C 单遍检查并提前退出；其他大数据仍按块并行，
-        同时验证块内有序及相邻块边界。
+        数值内存源用 C 单遍检查并提前退出；其他大数据按块并行（滑动窗口限制
+        在飞行中的块数），同时验证块内有序及相邻块边界，一旦能判定无序就
+        提前返回，不再读取后续数据。
         """
         n = len(self)
         if n <= 1:
@@ -103,47 +63,50 @@ class SortMixin(Generic[T]):
 
         # 小数据：直接流式 O(n) 判断，进程启动开销不划算
         if n < cfg.linear_parallel_threshold:
-            prev: Any = _NO_PREV
+            try:
+                prev: Any = next(data)
+            except StopIteration:
+                return True
             for item in data:
-                if prev is not _NO_PREV and prev > item:
+                if prev > item:
                     return False
                 prev = item
             return True
 
         workers = max_workers or default_workers()
         chunk_size = choose_parallel_chunk_size(n, workers, cfg.parallel_chunk_min_size)
-        chunk_bounds: list[tuple[T, T]] = []
         pool = get_pool(max_workers)
-        futures = []
-        chunk: list[T] = []
+        # 滑动窗口：限制在飞行中的块数。读得比 worker 判得快时，主线程在窗口满后
+        # 等最旧的一块结果——块内一旦无序就能停下，不会把整条流白白读完
+        window = max(2, workers * 2)
+        in_flight: deque[Future[bool]] = deque()
+        has_prev_tail = False
+        prev_tail: Any = None
         try:
-            for item in data:
-                chunk.append(item)
-                if len(chunk) >= chunk_size:
-                    futures.append(pool.submit(chunk_is_sorted, (chunk,)))
-                    chunk_bounds.append((chunk[0], chunk[-1]))
-                    chunk = []
-            if chunk:
-                futures.append(pool.submit(chunk_is_sorted, (chunk,)))
-                chunk_bounds.append((chunk[0], chunk[-1]))
-
-            # 1) 所有 chunk 内部必须有序
-            for fut in futures:
-                if not fut.result():
+            exhausted = False
+            while not exhausted:
+                while not exhausted and len(in_flight) < window:
+                    chunk = list(itertools.islice(data, chunk_size))
+                    if not chunk:
+                        exhausted = True
+                        break
+                    # 已跑完的块里出现无序：不必再读后续数据（只看已完成的，不阻塞）
+                    if any(fut.done() and not fut.result() for fut in in_flight):
+                        return False
+                    # 相邻块边界逆序（第 i 块尾 > 第 i+1 块头）：读到这里即可判定，不必等 worker
+                    if has_prev_tail and prev_tail > chunk[0]:
+                        return False
+                    prev_tail = chunk[-1]
+                    has_prev_tail = True
+                    in_flight.append(pool.submit(chunk_is_sorted, (chunk,)))
+                # 窗口满：等最旧的一块；块内无序到这里就停
+                if in_flight and not in_flight.popleft().result():
                     return False
-
-            # 2) chunk 之间必须有序：第 i 块尾 <= 第 i+1 块头
-            for i in range(len(chunk_bounds) - 1):
-                if chunk_bounds[i][1] > chunk_bounds[i + 1][0]:  # type: ignore[operator]
-                    return False
-
             return True
-        except BaseException:
-            # 早停/异常：取消未启动的 future（共享池保持运行）
-            for fut in futures:
-                if not fut.done():
-                    fut.cancel()
-            raise
+        finally:
+            # 早停/异常：取消未启动的 future（共享池保持运行）；对已完成的调用是空操作
+            for fut in in_flight:
+                fut.cancel()
 
     def _big_iter_sort(
         self,
@@ -207,14 +170,11 @@ class SortMixin(Generic[T]):
 
         pool = get_pool(max_workers)
         futures: list[Any] = []
-        chunk: list[T] = []
         try:
-            for item in data:
-                chunk.append(item)
-                if len(chunk) >= chunk_size:
-                    futures.append(pool.submit(sort_chunk, (chunk, key, reverse)))
-                    chunk = []
-            if chunk:
+            while True:
+                chunk = list(itertools.islice(data, chunk_size))
+                if not chunk:
+                    break
                 futures.append(pool.submit(sort_chunk, (chunk, key, reverse)))
             sorted_chunks = [fut.result() for fut in futures]
         except BaseException:
@@ -223,13 +183,7 @@ class SortMixin(Generic[T]):
                     fut.cancel()
             raise
 
-        if reverse:
-            # 每块已降序排列；用 _ReverseWrapper 包装后 heapq.merge 升序归并，
-            # 解包后即为全局降序。
-            wrapped = [_wrap_reverse(sc, key) for sc in sorted_chunks]
-            yield from _unwrap_reverse(heapq.merge(*wrapped))
-        else:
-            yield from heapq.merge(*sorted_chunks, key=key)
+        yield from heapq.merge(*sorted_chunks, key=key, reverse=reverse)
 
     def _external_sort(
         self,
@@ -260,12 +214,20 @@ class SortMixin(Generic[T]):
     ) -> Generator[tuple[int, T], None, None]:
         """二分查找（先排序，再 bisect）。
 
-        数值内存源且无 key 时先用 C 排序副本物化；其他源沿用三级排序分流。
-        随后用 bisect_left / bisect_right 夹出 [left, right) 命中区间，
+        数值内存源且无 key 时在 C 排序副本上直接二分（py_bisect_range），
+        不再把整个数组物化成 list；target 与后端类型不兼容时退回物化 +
+        bisect。其他源沿用三级排序分流后物化。随后夹出 [left, right) 命中区间，
         返回 (排序后下标, 命中元素)，而不是原始数据下标。
         """
         fast = fast_numeric(self) if key is None else None
         if fast is not None:
+            v = coerce_target(fast, target)
+            if v is not None:
+                left, right = fast.py_sorted_copy(False).py_bisect_range(v)
+                for i in range(left, right):
+                    # 命中元素与 v 等值且同类型（int 源即 target，float 源为 float）
+                    yield (i, v)
+                return
             sorted_list: list[T] = fast.py_sorted_copy(False).py_to_list()
         else:
             sorted_iter: Generator[T, None, None] = self._big_iter_sort(

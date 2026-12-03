@@ -106,6 +106,9 @@ class BaseBigArrayList(_CoreBase[T], CRUDMixin[T], StreamMixin[T], SortMixin[T],
 - 块大小由 `choose_external_sort_chunk_size` 决定：目标 32 块，单块 100k~5M
 - 分桶文件缓冲独立使用 `bucket_file_buffer_size`（默认 64KB），不要改回通用 `IO_BUFFER_SIZE`（8MB），否则数百桶会占数 GB
 - 数值 `distinct()` 返回首次出现下标对应的原对象；含 NaN 必须回退 Python，不能用 C 相等语义覆盖对象身份语义
+- float `min`/`max` 的 NaN 语义 = 内置 `min`/`max`：首元素为 NaN 才返回 NaN，否则 NaN 被跳过。并行版靠"先判首元素 + 分段用 ±inf 哨兵"保持一致；分段初值不能取 `data[lo]`（NaN 落在分段开头会污染结果，空分段会越界读）
+- 多块降序归并统一用 `heapq.merge(..., reverse=True)`（3.10+ 对非数值元素安全：实现只把下标乘 -1，不乘元素），相等元素保持输入顺序；不要再引入 `_ReverseWrapper` 之类的逐元素包装
+- float 并行 `sum` 是分段求和，结果与串行累加可能相差末位（int 源精确）；要逐位可复现就固定线程数或调高 `fast_parallel_threshold`
 
 ### 3.8 mypy 严格模式 + 已知 type:ignore 码
 - `disallow_untyped_defs=true` + `warn_return_any=true` 已开，所有函数必须全标注

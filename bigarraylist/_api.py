@@ -70,7 +70,7 @@ def _iter_distinct_indices(source: Any, indices: list[int]) -> Generator[Any, No
 
 
 def _is_int64(fast: Any) -> bool:
-    """并行聚合快路（py_*_parallel）仅 Int64Array 实现；Float64Array 走串行 C 版。"""
+    """int 后端判定：map/filter/reduce/count_if 快路仅 Int64Array 实现这批方法。"""
     return Int64Array is not None and isinstance(fast, Int64Array)
 
 
@@ -304,9 +304,9 @@ class BigArrayList(BaseBigArrayList):
         """二分查找：返回生成器，每项为 (排序后下标, 命中元素)。
 
         流程：
-            1) 数值内存源使用 C 排序副本；其他源走 _big_iter_sort
-            2) 物化为 list（bisect 需要 arr[mid] 随机访问）
-            3) bisect_left / bisect_right 定位所有命中位置，逐个 yield
+            1) 数值内存源且 target 类型匹配：在 C 排序副本上直接二分，不物化 list；
+               其他情况走 _big_iter_sort 后物化为 list（bisect 需要 arr[mid] 随机访问）
+            2) 夹出 [left, right) 命中区间，逐个 yield
 
         参数：
             target:      要查找的元素；若 key 不为 None，则比较 key(target)
@@ -638,7 +638,7 @@ class BigArrayList(BaseBigArrayList):
                 if len(fast) == 0:
                     return default  # 空数据：快路径 py_min 返回 None，需对齐 default 语义
                 cfg = self._get_config()
-                if len(fast) >= cfg.fast_parallel_threshold and _is_int64(fast):
+                if len(fast) >= cfg.fast_parallel_threshold:
                     return fast.py_min_parallel(cfg.fast_parallel_threads)  # type: ignore[no-any-return]
                 return fast.py_min()  # type: ignore[no-any-return]
         return self._min(key=key, default=default)
@@ -662,7 +662,7 @@ class BigArrayList(BaseBigArrayList):
                 if len(fast) == 0:
                     return default  # 空数据：快路径 py_max 返回 None，需对齐 default 语义
                 cfg = self._get_config()
-                if len(fast) >= cfg.fast_parallel_threshold and _is_int64(fast):
+                if len(fast) >= cfg.fast_parallel_threshold:
                     return fast.py_max_parallel(cfg.fast_parallel_threads)  # type: ignore[no-any-return]
                 return fast.py_max()  # type: ignore[no-any-return]
         return self._max(key=key, default=default)
@@ -671,15 +671,15 @@ class BigArrayList(BaseBigArrayList):
         """求和。元素需支持 + 运算符（数值等）。空数据返回 0。
 
         数值源（int/float）且 Cython 后端可用时走 C 级紧凑数组快路径，
-        否则纯 Python 流式累加。
+        否则纯 Python 流式累加。float 源达到 fast_parallel_threshold 时分段
+        并行求和，结果可能与串行累加相差末位（int 源不受影响）。
         """
         # 快路径：list/tuple 全数值源 + .pyd 已编译 → C 级求和
         # 转换失败的元素（bool 语义不同，超范围 int 混 float 等）自动回退慢路径
         fast = fast_numeric(self)
         if fast is not None:
             cfg = self._get_config()
-            # py_sum_parallel 仅 Int64Array 实现；float 源（含 >= 阈值）走串行 C 版
-            if len(fast) >= cfg.fast_parallel_threshold and _is_int64(fast):
+            if len(fast) >= cfg.fast_parallel_threshold:
                 return fast.py_sum_parallel(cfg.fast_parallel_threads)
             return fast.py_sum()
         return self._sum()

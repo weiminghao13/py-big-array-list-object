@@ -46,40 +46,6 @@ from .parallel import sort_chunk
 T = TypeVar("T")
 
 
-class _ReverseWrapper:
-    """包装元素，比较时取反，用于 heapq.merge 降序归并（external_sort 内部用）。
-
-    与 operators/sort.py 中的同名类功能一致，此处独立定义避免循环导入。
-    """
-
-    __slots__ = ("key", "value")
-
-    def __init__(self, key: Any, value: Any) -> None:
-        self.key = key
-        self.value = value
-
-    def __lt__(self, other: _ReverseWrapper) -> bool:
-        return self.key > other.key  # type: ignore[no-any-return]
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, _ReverseWrapper):
-            return NotImplemented
-        return self.key == other.key  # type: ignore[no-any-return]
-
-
-def _wrap_reverse(
-    it: Iterable[T], key: Callable[[T], Any] | None
-) -> Generator[_ReverseWrapper, None, None]:
-    for item in it:
-        k = key(item) if key is not None else item
-        yield _ReverseWrapper(k, item)
-
-
-def _unwrap_reverse(it: Iterable[_ReverseWrapper]) -> Generator[T, None, None]:
-    for wrapped in it:
-        yield wrapped.value
-
-
 # 旧的双缓冲流水线深度常量：保留名字向后兼容（可被 import），
 # 实际深度由 _resolve_pipeline_depth 按 worker 数/config 动态决定（P0-3）。
 _BUFFER_DEPTH = 2
@@ -313,11 +279,7 @@ def external_sort(
                 yield from merge_numeric_files(files, numeric_merge_kind, reverse)
             else:
                 file_iters: list[Generator[T, None, None]] = [_file_iter_cls(f) for f in files]
-                if reverse:
-                    wrapped = [_wrap_reverse(it, key) for it in file_iters]
-                    yield from _unwrap_reverse(heapq.merge(*wrapped))
-                else:
-                    yield from heapq.merge(*file_iters, key=key)  # type: ignore[arg-type]
+                yield from heapq.merge(*file_iters, key=key, reverse=reverse)  # type: ignore[arg-type]
         finally:
             for f in files:
                 try:

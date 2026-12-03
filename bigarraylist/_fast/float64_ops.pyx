@@ -3,18 +3,32 @@
 """float64 紧凑数组后端（Cython 快路径，第四步新增）。
 
 与 Int64Array 同骨架：malloc 紧凑数组 + OWNDATA 语义 + C 级循环。
-覆盖数值最常用算子：sum/min/max/sort/view；含 NaN 的数据
-min/max 返回 Python float('nan')（对齐 min()/max() 传播 NaN 的语义）。
+覆盖数值最常用算子：sum/min/max（含 prange 多线程版）、sort、view、二分查找。
+min/max 的 NaN 语义与 Python min()/max() 一致：首元素为 NaN 时结果就是 NaN，
+否则 NaN 在比较中恒被跳过（串行版与多线程版均按此规则）。
 
 元素必须可转 float（int/float/bool 除外——bool 语义不同被拒）；
 转换失败抛 TypeError/OverflowError，调用方捕获后回退 Python 后端。
 """
 
 from cpython.bytes cimport PyBytes_FromStringAndSize
+from libc.math cimport INFINITY
 from libc.stdint cimport uint64_t, uint8_t
 from libc.stdlib cimport calloc, free, malloc
+cimport openmp
+from cython.parallel cimport prange
 
 __all__ = ["Float64Array"]
+
+
+cdef inline int _resolve_threads_f(Py_ssize_t num_threads) noexcept:
+    """线程数解析：0 表示取 OpenMP 默认值（通常等于逻辑核数），最少 1。"""
+    cdef int nt = <int>num_threads
+    if nt <= 0:
+        nt = openmp.omp_get_max_threads()
+    if nt < 1:
+        nt = 1
+    return nt
 
 # introsort 小分区阈值（与 int64_ops 保持一致）
 cdef int _SORT_CUTOFF = 16
@@ -156,6 +170,120 @@ cdef class Float64Array:
                     m = self.data[i]
         return m
 
+    # ==================== 多线程并行聚合（prange + GIL 释放）====================
+    # 与 Int64Array.py_*_parallel 同骨架：每线程规约独立分段，主线程汇总局部结果。
+    # 线程数多于元素数时会出现空分段，其局部值落在哨兵上，汇总时是恒等元。
+
+    def py_sum_parallel(self, Py_ssize_t num_threads=0):
+        """多线程求和：每线程累加独立分段，主线程汇总局部和。空数据返回 0.0。
+
+        浮点加法不满足结合律：分段求和的结果与串行 py_sum 可能相差末位
+        （分段通常更接近精确值），调用方若要逐位可复现应固定线程数。
+        """
+        cdef:
+            Py_ssize_t i, t, lo, hi, chunk
+            int nt
+            double* partials = NULL
+            double local, total = 0.0
+        if self.n == 0:
+            return 0.0
+        nt = _resolve_threads_f(num_threads)
+        partials = <double*>malloc(nt * sizeof(double))
+        if partials == NULL:
+            raise MemoryError(f"无法分配 {nt} 个线程局部结果")
+        chunk = (self.n + nt - 1) // nt
+        with nogil:
+            for t in prange(nt, num_threads=nt):
+                lo = t * chunk
+                hi = lo + chunk
+                if hi > self.n:
+                    hi = self.n
+                local = 0.0
+                for i in range(lo, hi):
+                    local = local + self.data[i]
+                partials[t] = local
+        for t in range(nt):
+            total += partials[t]
+        free(partials)
+        return total
+
+    def py_min_parallel(self, Py_ssize_t num_threads=0):
+        """多线程最小值：空数据返回 None。
+
+        NaN 语义与串行 py_min（即 Python min）一致：首元素为 NaN 时结果就是
+        NaN，否则 NaN 在比较中恒被跳过。先判首元素，再让各分段以 +inf 为
+        哨兵——NaN 不会成为局部最小值，也就不会跨分段污染结果。
+        """
+        cdef:
+            Py_ssize_t i, t, lo, hi, chunk
+            int nt
+            double* partials = NULL
+            double local, m
+        if self.n == 0:
+            return None
+        if self.data[0] != self.data[0]:
+            return self.data[0]
+        nt = _resolve_threads_f(num_threads)
+        partials = <double*>malloc(nt * sizeof(double))
+        if partials == NULL:
+            raise MemoryError(f"无法分配 {nt} 个线程局部结果")
+        chunk = (self.n + nt - 1) // nt
+        with nogil:
+            for t in prange(nt, num_threads=nt):
+                lo = t * chunk
+                hi = lo + chunk
+                if hi > self.n:
+                    hi = self.n
+                local = INFINITY
+                for i in range(lo, hi):
+                    if self.data[i] < local:
+                        local = self.data[i]
+                partials[t] = local
+        m = INFINITY
+        for t in range(nt):
+            if partials[t] < m:
+                m = partials[t]
+        free(partials)
+        return m
+
+    def py_max_parallel(self, Py_ssize_t num_threads=0):
+        """多线程最大值：空数据返回 None。
+
+        NaN 语义与串行 py_max（即 Python max）一致：首元素为 NaN 时结果就是
+        NaN，否则 NaN 在比较中恒被跳过；分段哨兵取 -inf，理由同 py_min_parallel。
+        """
+        cdef:
+            Py_ssize_t i, t, lo, hi, chunk
+            int nt
+            double* partials = NULL
+            double local, m
+        if self.n == 0:
+            return None
+        if self.data[0] != self.data[0]:
+            return self.data[0]
+        nt = _resolve_threads_f(num_threads)
+        partials = <double*>malloc(nt * sizeof(double))
+        if partials == NULL:
+            raise MemoryError(f"无法分配 {nt} 个线程局部结果")
+        chunk = (self.n + nt - 1) // nt
+        with nogil:
+            for t in prange(nt, num_threads=nt):
+                lo = t * chunk
+                hi = lo + chunk
+                if hi > self.n:
+                    hi = self.n
+                local = -INFINITY
+                for i in range(lo, hi):
+                    if self.data[i] > local:
+                        local = self.data[i]
+                partials[t] = local
+        m = -INFINITY
+        for t in range(nt):
+            if partials[t] > m:
+                m = partials[t]
+        free(partials)
+        return m
+
     # ==================== 排序（C 级 introsort）====================
 
     def py_sort(self, bint reverse=False):
@@ -202,6 +330,34 @@ cdef class Float64Array:
                     out.data[j] = tmp
                     j -= 1
         return out
+
+    def py_bisect_range(self, double target):
+        """在已升序排列的数组上做 C 级二分查找，返回 (left, right) 命中区间。
+
+        等价于 (bisect_left(a, target), bisect_right(a, target))，但不物化
+        任何 Python 对象。
+        """
+        cdef:
+            Py_ssize_t lo, hi, mid, left, right
+        with nogil:
+            lo = 0
+            hi = self.n
+            while lo < hi:
+                mid = lo + ((hi - lo) >> 1)
+                if self.data[mid] < target:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            left = lo
+            hi = self.n
+            while lo < hi:
+                mid = lo + ((hi - lo) >> 1)
+                if self.data[mid] <= target:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            right = lo
+        return (left, right)
 
     # ==================== 切片视图（零拷贝）====================
 

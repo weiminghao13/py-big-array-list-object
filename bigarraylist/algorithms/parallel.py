@@ -37,15 +37,30 @@ def sort_chunk(args: tuple[Any, ...]) -> list[T]:
     return sorted(chunk, key=key, reverse=reverse)
 
 
+# 有序性检查哨兵：不能用 None（元素本身可能是 None）
+_NO_VALUE: Any = object()
+
+
 def chunk_is_sorted(args: tuple[list[T]]) -> bool:
     """判断单个 chunk 是否升序（模块级，供子进程 pickle 调用）。
 
-    实现用 ``chunk == sorted(chunk)`` 而非纯 Python 索引循环：
-    Timsort 对近似有序输入是 O(n)，且比较全程 C 速度，
-    比逐元素字节码循环快一个数量级以上（P0-3）。
+    相邻两两比较 + 提前退出（P2-1）：乱序输入（is_sorted 的常见否决场景）
+    在第一对逆序处立即返回 False，不再像 ``chunk == sorted(chunk)`` 那样
+    先付一次完整排序 + O(n) 拷贝；全有序输入退化为 O(n) 线性扫描
+    （纯 Python 字节码，比 Timsort 的 C 比较慢，但省掉整块 sorted 拷贝的
+    内存峰值）。进程池路径还要把整个 chunk pickle 传给子进程，
+    传输开销本来就占大头。
     """
     (chunk,) = args
-    return chunk == sorted(chunk)  # type: ignore[type-var]
+    it = iter(chunk)
+    prev = next(it, _NO_VALUE)
+    if prev is _NO_VALUE:
+        return True
+    for x in it:
+        if x < prev:  # type: ignore[operator]
+            return False
+        prev = x
+    return True
 
 
 # ==================== 向后兼容别名 ====================

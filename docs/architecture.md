@@ -27,7 +27,7 @@
 | `_api.py` | 公共方法签名 + 入口参数校验 + 用户级语义 + 数值快路拦截 | 不实现算法细节，转调 mixin |
 | `operators/` | 用 `_fresh_iter()` 实现各类算子（CRUD / 查找 / 排序 / 流式） | 不校验参数、不声明字段 |
 | `core/base.py` | `__slots__` + 迭代协议 + `_fresh_iter` + `_DiskSpillIterable`（from_stream 落盘）+ 蓄水池抽样 | 不实现算子（除 `_sample` 直接依赖算法函数） |
-| `algorithms/` | 可独立调用的算法实现（external_sort / build_buckets / sort_chunk / 帧IO / reservoir_sample） | 不持有状态、不访问实例字段 |
+| `algorithms/` | 可独立调用的算法实现（external_sort / build_buckets / sort_chunk / 帧IO / reservoir_sample·Algorithm L 跳步） | 不持有状态、不访问实例字段 |
 | `_fast/` | Cython 紧凑数值数组（int64/float64）+ 帧编解码 + C 多路归并；`.pyd` 未编译时静默回退 | 不触碰实例状态，只收 list / 迭代器 |
 | `utils/` + `config` + `exceptions` | 量级判定 / 参数校验 / 阈值配置 / 异常层次 | 无业务逻辑 |
 
@@ -99,6 +99,12 @@ with arr.build_buckets(key_func=lambda u: u.id) as idx:
         hits = list(idx.find(tgt))   # 每次只扫目标桶
 ```
 
+建桶阶段内存受 `bucket_max_buffered_entries`（默认 262_144，0/负数不限）封顶：
+所有桶批缓冲的元素总数超限即冲刷全部非空桶。没有该上限时峰值 =
+min(n, 桶数 × pickle_batch_size)——均匀分布 + 小桶数时几乎全部数据都滞留内存
+到收尾才落盘。整批缓冲直接 `pickle.dump`（免 `dump_batches` 重建拷贝），
+`key_func=None` 时元素本身作 key，无恒等 lambda 开销。
+
 ## 排序分流
 
 数值内存源（list/tuple 且全为 int64/float64、无 key 函数）直接走 `_fast` C introsort，
@@ -135,9 +141,10 @@ with arr.build_buckets(key_func=lambda u: u.id) as idx:
 
 | 算子 | C 实现 |
 | --- | --- |
-| `sort` / `binary_search` | introsort 到新数组再物化 |
+| `sort` | introsort 到新数组再物化 |
+| `binary_search` | introsort 到新数组后 C 级二分（`py_bisect_range`），不物化 list |
 | `find` / `in` | C 线性扫描直接给出全部命中下标 |
-| `sum` / `avg` / `min` / `max` | C 循环；int 源且 ≥ `fast_parallel_threshold` 切 prange 多线程 |
+| `sum` / `avg` / `min` / `max` | C 循环；int/float 源且 ≥ `fast_parallel_threshold` 切 prange 多线程 |
 | `distinct` | C 哈希表返回首次出现下标（NaN 回退 Python，保留对象身份语义） |
 | `map` / `filter` / `reduce` / `count_if` | C 循环 + Python 回调（仅 int 源；float 源回退通用路径） |
 | `is_sorted` / `view` | C 单遍检查 / 步长 1 零拷贝指针偏移 |
@@ -159,6 +166,7 @@ cfg = BigArrayConfig(
     external_sort_chunk_target=32,        # 目标块数
     bucket_max_count=1024,                # 桶数上限（文件描述符约束）
     bucket_file_buffer_size=64 * 1024,     # 每桶文件缓冲（字节）
+    bucket_max_buffered_entries=262_144,   # 建桶阶段所有桶缓冲元素总数上限（0/负数不限）
 )
 arr = BigArrayList(data, config=cfg)
 ```

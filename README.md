@@ -56,10 +56,10 @@ with arr.build_buckets() as idx:
 | 惰性迭代 | `__next__` / `cycle` | 标准协议耗尽即停；`.cycle()` 无限循环 |
 | 增删改插 | `append` / `remove` / `replace` / `insert` | 全惰性、不物化 |
 | 线性查找 | `find` | 数值内存源 C 扫描；其他源线性/并行分块 |
-| 二分查找 | `binary_search` | 数值源复用 C 排序副本后 bisect，返回排序后下标 |
+| 二分查找 | `binary_search` | 数值源在 C 排序副本上直接二分（不物化 list），返回排序后下标 |
 | 分桶查找（一次性） | `bucket_find` | 哈希分桶 + 单桶扫描，每次重建桶 |
 | **持久化分桶（新）** | `build_buckets` | 建桶一次返回 `BucketIndex`，多次 `find` 复用 |
-| 蓄水池抽样 | `sample` | O(k) 内存，无需预知总量 |
+| 蓄水池抽样 | `sample` | Algorithm L 跳步：O(k) 内存，无需预知总量，期望 O(k·log(n/k)) 次随机调用 |
 | 二级索引 | `build_index` | `dict[key] -> list[下标]`，O(1) 判定 |
 | 统一查找 | `auto_find` | 单次查询直接线性/并行查找，不建桶 |
 | 排序 | `sort` | 数值内存源 C 排序；其他源按阈值内存/外部排序；数值磁盘帧 C 多路归并 |
@@ -110,7 +110,7 @@ PyBigArrayListObject/
 ## 质量工具
 
 ```bash
-pytest                          # 跑测试（133 个）
+pytest                          # 跑测试（219 个）
 ruff check bigarraylist tests examples   # Lint
 ruff format bigarraylist tests examples  # 格式化
 mypy bigarraylist               # 静态类型检查（严格模式：disallow_untyped_defs 等）
